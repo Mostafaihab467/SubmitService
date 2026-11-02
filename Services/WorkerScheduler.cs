@@ -1,37 +1,40 @@
 using Avalonia.Threading;
 using submitServWinCASH.Helpers;
 using System;
+using System.Threading.Tasks;
 
 namespace submitServWinCASH.Services
 {
     /// <summary>
-    /// Daily start/stop schedule for one worker (local time). With the defaults (start 04:00,
-    /// stop 02:00) the worker is ON from 04:00 until 02:00 of the next day and OFF between 02:00 and 04:00.
+    /// Daily auto-stop / auto-resume schedule for the WinCash worker (local time).
+    /// With the defaults (start 04:00, stop 02:00) the worker is ON from 04:00 until 02:00 of the
+    /// next day and OFF between 02:00 and 04:00.
     ///
-    /// Behaviour:
-    ///  * App launch INSIDE the window  -> worker starts automatically (reason "Scheduled").
-    ///  * App launch OUTSIDE the window -> worker stays stopped until the next start time.
-    ///  * Reaching the start time       -> start (even if the user had stopped it manually earlier).
-    ///  * Reaching the stop time        -> stop (reason "Scheduled").
-    ///  * Manual Stop inside the window -> respected: the scheduler will NOT restart it until the next
-    ///                                     scheduled start time (or until the user presses Start again).
-    ///  * Manual Start outside the window -> allowed; it keeps running until the next scheduled stop time.
-    ///  * Changing the times in the Config dialog is applied immediately (see <see cref="ApplyConfig"/>).
-    /// Boundaries are detected as "outside -> inside" / "inside -> outside" transitions of a 15 s poll,
-    /// so a PC sleep or a clock jump that skips a boundary is still handled on the next tick.
+    /// The scheduler is DISARMED when the app opens: nothing starts automatically.
+    ///  * "Start WinCash" -> <see cref="ArmAsync"/>: the schedule is armed and
+    ///        - inside the run window  : the worker starts right away (reason "Manual start by user");
+    ///        - inside the off window  : the worker is NOT started; status shows "Waiting for 04:00" and
+    ///                                   the worker starts by itself when the start time is reached
+    ///                                   (reason "Scheduled").
+    ///  * While armed: reaching the stop time stops the worker (reason "Scheduled", e-mail sent) and
+    ///    reaching the start time resumes it (reason "Scheduled", e-mail sent).
+    ///  * "Stop WinCash" -> <see cref="Disarm"/>: the schedule is disarmed completely, so there is no
+    ///    auto-resume until the user clicks Start WinCash again.
+    ///  * Changing the times in the Config dialog is applied immediately (see <see cref="ApplyConfig"/>);
+    ///    it has no effect on a disarmed (stopped) worker.
+    /// The state is re-evaluated every 15 s by comparing the clock with the window, so a PC sleep or a
+    /// clock jump across a boundary is handled on the next tick.
     /// </summary>
     public sealed class WorkerScheduler
     {
         private readonly SubmitWorker _worker;
         private readonly DispatcherTimer _timer;
-
-        private bool? _lastInWindow;       // null until the first evaluation
-        private bool _manualStopped;       // user stopped inside the window -> no auto-restart until next start boundary
-        private bool _manualOutsideRun;    // user started outside the window -> not killed by schedule edits
-        private bool _reconcile;           // schedule was edited: re-evaluate the current state once
+        private bool _armed;
 
         public TimeSpan StartTime { get; private set; }
         public TimeSpan StopTime { get; private set; }
+
+        public bool IsArmed => _armed;
 
         /// <summary>Raised whenever the schedule state/text changes (for the status label).</summary>
         public event Action<string> StatusChanged;
@@ -41,28 +44,54 @@ namespace submitServWinCASH.Services
             _worker = worker;
             LoadTimesFromSettings();
 
-            _worker.StateChanged += Worker_StateChanged;
+            _worker.StateChanged += (w, started, reason, detail) => RaiseStatus();
 
             _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
             _timer.Tick += (s, e) => Evaluate();
         }
 
-        public void Start()
+        /// <summary>"Start WinCash": arm the schedule and start now if inside the run window.</summary>
+        public async Task ArmAsync()
         {
-            _timer.Start();
-            Evaluate();
+            LoadTimesFromSettings();
+
+            if (!_armed)
+            {
+                _armed = true;
+                _timer.Start();
+            }
+
+            var inWindow = IsInWindow(DateTime.Now.TimeOfDay, StartTime, StopTime);
+            if (inWindow)
+            {
+                if (!_worker.IsRunning)
+                    await _worker.StartAsync(WorkerChangeReason.Manual, "Manual start by user");
+            }
+            else
+            {
+                _worker.LogEvent($"Armed - Waiting for {StartTime:hh\\:mm} (off window {StopTime:hh\\:mm}-{StartTime:hh\\:mm}); will start automatically.");
+            }
+            RaiseStatus();
+        }
+
+        /// <summary>"Stop WinCash": disarm completely (no auto-resume). The caller stops the worker.</summary>
+        public void Disarm()
+        {
+            _armed = false;
+            _timer.Stop();
+            RaiseStatus();
         }
 
         public void Dispose()
         {
+            _armed = false;
             _timer.Stop();
         }
 
-        /// <summary>Re-reads the times from AppSettings and re-evaluates immediately.</summary>
+        /// <summary>Re-reads the times from AppSettings and re-evaluates immediately (only if armed).</summary>
         public void ApplyConfig()
         {
             LoadTimesFromSettings();
-            _reconcile = true;
             Evaluate();
         }
 
@@ -75,10 +104,14 @@ namespace submitServWinCASH.Services
 
         public string Describe()
         {
-            var inWindow = IsInWindow(DateTime.Now.TimeOfDay, StartTime, StopTime);
-            return $"Schedule: auto-start {StartTime:hh\\:mm}, auto-stop {StopTime:hh\\:mm} (local time). " +
-                   (inWindow ? "Now inside the run window." : "Now outside the run window (waiting for start).") +
-                   (_manualStopped ? " Manually stopped - waits for the next scheduled start." : "");
+            string times = $"daily run window {StartTime:hh\\:mm} -> {StopTime:hh\\:mm} (local time)";
+            if (!_armed)
+                return $"Schedule: not armed - WinCash is stopped. Click 'Start WinCash' to arm it ({times}).";
+
+            if (_worker.IsRunning)
+                return $"Schedule: armed, running. Auto-stop at {StopTime:hh\\:mm}, auto-resume at {StartTime:hh\\:mm}.";
+
+            return $"Schedule: armed - Waiting for {StartTime:hh\\:mm} (worker is off until then and will start automatically).";
         }
 
         private void LoadTimesFromSettings()
@@ -89,62 +122,18 @@ namespace submitServWinCASH.Services
             StopTime = stop;
         }
 
-        private void Worker_StateChanged(SubmitWorker w, bool started, WorkerChangeReason reason, string detail)
-        {
-            if (reason != WorkerChangeReason.Manual) return;
-
-            var inWindow = IsInWindow(DateTime.Now.TimeOfDay, StartTime, StopTime);
-            if (started)
-            {
-                _manualStopped = false;
-                _manualOutsideRun = !inWindow;
-            }
-            else
-            {
-                _manualStopped = true;
-                _manualOutsideRun = false;
-            }
-            RaiseStatus();
-        }
-
         private async void Evaluate()
         {
             try
             {
-                var inWindow = IsInWindow(DateTime.Now.TimeOfDay, StartTime, StopTime);
-                var previous = _lastInWindow;
-                _lastInWindow = inWindow;
-
-                if (previous == null)
+                if (_armed)
                 {
-                    // First evaluation after app launch.
+                    var inWindow = IsInWindow(DateTime.Now.TimeOfDay, StartTime, StopTime);
                     if (inWindow && !_worker.IsRunning)
-                        await _worker.StartAsync(WorkerChangeReason.Scheduled, $"Scheduled - app launched inside the run window ({StartTime:hh\\:mm}-{StopTime:hh\\:mm})");
-                }
-                else if (inWindow && !previous.Value)
-                {
-                    // Start boundary crossed: a new run window begins; a manual stop no longer applies.
-                    _manualStopped = false;
-                    _manualOutsideRun = false;
-                    if (!_worker.IsRunning)
                         await _worker.StartAsync(WorkerChangeReason.Scheduled, $"Scheduled start {StartTime:hh\\:mm}");
+                    else if (!inWindow && _worker.IsRunning)
+                        _worker.Stop(WorkerChangeReason.Scheduled, $"Scheduled stop {StopTime:hh\\:mm} - waiting for {StartTime:hh\\:mm}");
                 }
-                else if (!inWindow && previous.Value)
-                {
-                    // Stop boundary crossed.
-                    _manualOutsideRun = false;
-                    if (_worker.IsRunning)
-                        _worker.Stop(WorkerChangeReason.Scheduled, $"Scheduled stop {StopTime:hh\\:mm}");
-                }
-                else if (_reconcile)
-                {
-                    // Schedule edited while nothing crossed a boundary: bring the worker in line right away.
-                    if (inWindow && !_worker.IsRunning && !_manualStopped)
-                        await _worker.StartAsync(WorkerChangeReason.Scheduled, $"Scheduled - schedule updated ({StartTime:hh\\:mm}-{StopTime:hh\\:mm}), now inside the run window");
-                    else if (!inWindow && _worker.IsRunning && !_manualOutsideRun)
-                        _worker.Stop(WorkerChangeReason.Scheduled, $"Scheduled - schedule updated ({StartTime:hh\\:mm}-{StopTime:hh\\:mm}), now outside the run window");
-                }
-                _reconcile = false;
             }
             catch (Exception ex)
             {

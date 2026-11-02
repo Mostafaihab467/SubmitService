@@ -5,7 +5,7 @@ namespace submitServWinCASH.Views
 {
     /// <summary>
     /// Submission statistics panel (Total / Accepted(success) / Rejected / Failed / Rate).
-    /// One instance is used per worker (Billing and EReceipt_Logs).
+    /// One instance is used per worker (Billing and WinCash).
     /// </summary>
     public partial class StatsPanel : UserControl
     {

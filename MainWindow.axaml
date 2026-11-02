@@ -115,12 +115,12 @@
                                         Click="Billing_Stop_Click" />
                             </WrapPanel>
 
-                            <TextBlock Text="EReceipt_Logs worker (WinCash)" Margin="0,0,0,4" 
+                            <TextBlock Text="WinCash worker" Margin="0,0,0,4" 
                                        Foreground="{DynamicResource LabelForeground}" FontWeight="SemiBold"/>
                             <WrapPanel Margin="0,0,0,4">
-                                <Button x:Name="ERL_Start" Content="Start EReceipt_Logs" Width="210" 
+                                <Button x:Name="ERL_Start" Content="Start WinCash" Width="210" 
                                         Margin="0,0,8,0" Click="ERL_Start_Click" />
-                                <Button x:Name="ERL_Stop" Content="Stop EReceipt_Logs" Width="210" 
+                                <Button x:Name="ERL_Stop" Content="Stop WinCash" Width="210" 
                                         Click="ERL_Stop_Click" />
                             </WrapPanel>
                             <TextBlock x:Name="txt_ScheduleInfo" TextWrapping="Wrap" FontSize="11" Margin="0,0,0,12"
@@ -129,7 +129,7 @@
                             <WrapPanel Margin="0,0,0,12">
                                 <Button x:Name="Billing_Clear" Content="Clear Billing Log" Width="210" 
                                         Margin="0,0,8,0" Click="Billing_Clear_Click" />
-                                <Button x:Name="ERL_Clear" Content="Clear EReceipt_Logs Log" Width="210" 
+                                <Button x:Name="ERL_Clear" Content="Clear WinCash Log" Width="210" 
                                         Click="ERL_Clear_Click" />
                             </WrapPanel>
 
@@ -141,7 +141,7 @@
                             <WrapPanel Margin="0,10,0,0">
                                 <Button x:Name="button1" Content="One Batch (Billing)" Width="210" Height="40" 
                                         Margin="0,0,8,0" Click="button1_Click" Background="#D13438"/>
-                                <Button x:Name="ERL_OneBatch" Content="One Batch (EReceipt_Logs)" Width="210" Height="40" 
+                                <Button x:Name="ERL_OneBatch" Content="One Batch (WinCash)" Width="210" Height="40" 
                                         Click="ERL_OneBatch_Click" Background="#D13438"/>
                             </WrapPanel>
                         </StackPanel>
@@ -176,12 +176,12 @@
                             <views:StatsPanel x:Name="BillingStats" Grid.Row="2" Margin="0,8,0,0"/>
                         </Grid>
 
-                        <!-- EReceipt_Logs worker -->
+                        <!-- WinCash worker (EReceipt_Logs table) -->
                         <Grid Grid.Row="1" RowDefinitions="Auto,*,Auto" Margin="0,8,0,0">
                             <DockPanel Grid.Row="0" Margin="0,0,0,8">
                                 <TextBlock x:Name="txt_ERLState" Text="Stopped" DockPanel.Dock="Right" FontSize="12" 
                                            FontWeight="SemiBold" Foreground="#F44336"/>
-                                <TextBlock Text="EReceipt_Logs (WinCash) - Service Log" FontSize="14" FontWeight="Bold" 
+                                <TextBlock Text="WinCash - Service Log" FontSize="14" FontWeight="Bold" 
                                            Foreground="{DynamicResource AccentColor}"/>
                             </DockPanel>
                             <ScrollViewer Grid.Row="1"
@@ -194,7 +194,7 @@
                                          Foreground="{DynamicResource LogForeground}"
                                          FontFamily="Consolas, Courier New"
                                          FontSize="10"
-                                         Text="EReceipt_Logs worker ready. It starts automatically inside its daily schedule window." />
+                                         Text="WinCash worker is stopped. Click 'Start WinCash' to start it (and arm its daily schedule)." />
                             </ScrollViewer>
                             <views:StatsPanel x:Name="ERLStats" Grid.Row="2" Margin="0,8,0,0"/>
                         </Grid>

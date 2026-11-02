@@ -44,7 +44,7 @@
         <Grid RowDefinitions="*,Auto">
             <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto">
                 <StackPanel>
-                    <TextBlock Text="Email Alerts (EReceipt_Logs worker start / stop)" FontSize="14" FontWeight="Bold"
+                    <TextBlock Text="Email Alerts (WinCash worker start / stop)" FontSize="14" FontWeight="Bold"
                                Margin="0,0,0,12" Foreground="{DynamicResource AccentColor}"/>
 
                     <CheckBox x:Name="chkEnableEmailAlerts" Content="Enable email alerts" Margin="0,0,0,12"/>
@@ -61,9 +61,9 @@
                     <TextBlock Text="Recipient emails (comma or semicolon separated)" Margin="0,0,0,4" Foreground="{DynamicResource LabelForeground}" FontWeight="SemiBold"/>
                     <TextBox x:Name="txtRecipientEmails" TextWrapping="Wrap" AcceptsReturn="True" Height="64" Margin="0,0,0,18"/>
 
-                    <TextBlock Text="EReceipt_Logs Worker Schedule (local time)" FontSize="14" FontWeight="Bold"
+                    <TextBlock Text="WinCash Worker Schedule (local time)" FontSize="14" FontWeight="Bold"
                                Margin="0,0,0,8" Foreground="{DynamicResource AccentColor}"/>
-                    <TextBlock Text="The worker runs from the start time until the stop time (next day if the stop time is earlier)."
+                    <TextBlock Text="Once you click Start WinCash, the worker runs from the start time until the stop time (next day if the stop time is earlier). Stop WinCash disarms the schedule."
                                TextWrapping="Wrap" FontSize="11" Margin="0,0,0,10" Foreground="{DynamicResource LabelForeground}"/>
 
                     <Grid ColumnDefinitions="*,12,*" Margin="0,0,0,10">

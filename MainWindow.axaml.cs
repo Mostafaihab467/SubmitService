@@ -21,7 +21,8 @@ namespace submitServWinCASH
         private readonly WorkerLog _billingLog;
         private readonly WorkerLog _erlLog;
 
-        // Daily start/stop schedule - applies to the EReceipt_Logs worker only.
+        // Daily auto-stop/auto-resume schedule - applies to the WinCash worker only and is only armed
+        // after the user clicked "Start WinCash".
         private readonly WorkerScheduler _erlScheduler;
 
         public MainWindow()
@@ -32,7 +33,7 @@ namespace submitServWinCASH
             LoadSettingsToUI();
 
             BillingStats.Title = "\U0001F4CA Billing - Submission Statistics";
-            ERLStats.Title = "\U0001F4CA EReceipt_Logs - Submission Statistics";
+            ERLStats.Title = "\U0001F4CA WinCash - Submission Statistics";
 
             _billingLog = new WorkerLog(text => txt_Status_Log.Text = text);
             _erlLog = new WorkerLog(text => txt_ERL_Log.Text = text);
@@ -42,10 +43,10 @@ namespace submitServWinCASH
                 LogTarget = _billingLog,
                 SendEmailAlerts = false
             };
-            _erlWorker = new SubmitWorker("EReceipt_Logs", ReceiptSourceConfig.EReceiptLogs)
+            _erlWorker = new SubmitWorker("WinCash", ReceiptSourceConfig.EReceiptLogs)
             {
                 LogTarget = _erlLog,
-                SendEmailAlerts = true   // start/stop e-mails only for the EReceipt_Logs worker
+                SendEmailAlerts = true   // start/stop e-mails only for the WinCash worker
             };
 
             _billingWorker.StatsChanged += (w, s) => BillingStats.Update(s);
@@ -61,9 +62,8 @@ namespace submitServWinCASH
             _ = _billingWorker.RefreshDbCountsAsync();
             _ = _erlWorker.RefreshDbCountsAsync();
 
-            // Start the scheduler once the window is up: if we launched inside the run window the
-            // EReceipt_Logs worker starts now, otherwise it waits for the start time.
-            Opened += (s, e) => _erlScheduler.Start();
+            // Nothing starts automatically: both workers are Stopped when the app opens and the
+            // WinCash schedule is only armed after the user clicks "Start WinCash".
         }
 
         private static void UpdateStateLabel(TextBlock label, bool running)
@@ -147,16 +147,20 @@ namespace submitServWinCASH
             _billingLog.Clear();
         }
 
-        // ------------------------------------------------------------------ EReceipt_Logs worker
+        // ------------------------------------------------------------------ WinCash worker (EReceipt_Logs table)
 
         private async void ERL_Start_Click(object sender, RoutedEventArgs e)
         {
             ApplySettingsFromUi();
-            await _erlWorker.StartAsync(WorkerChangeReason.Manual, "Manual start by user");
+            // Arms the daily schedule and starts the worker now (or waits for the start time if
+            // clicked during the off window).
+            await _erlScheduler.ArmAsync();
         }
 
         private void ERL_Stop_Click(object sender, RoutedEventArgs e)
         {
+            // Disarms the schedule completely (no auto-resume) and stops the worker.
+            _erlScheduler.Disarm();
             StopWorker(_erlWorker);
         }
 

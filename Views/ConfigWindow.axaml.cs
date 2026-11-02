@@ -9,7 +9,7 @@ using System.Net.Mail;
 namespace submitServWinCASH.Views
 {
     /// <summary>
-    /// Dialog to view/edit the email alert settings and the EReceipt_Logs schedule times.
+    /// Dialog to view/edit the email alert settings and the WinCash schedule times.
     /// Save persists through <see cref="SettingsManager"/> and raises <see cref="SettingsSaved"/>
     /// so the main window can apply the new values immediately.
     /// </summary>
