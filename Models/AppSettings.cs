@@ -34,5 +34,13 @@ namespace submitServWinCASH
         // (default 04:00 -> 02:00, i.e. it is OFF between 02:00 and 04:00).
         public static string ScheduleStartTime { get; set; } = "04:00";
         public static string ScheduleStopTime { get; set; } = "02:00";
+
+        // ---- Billing worker performance (batched ETA submissions, pipeline). Applied at the next Start. ----
+        /// <summary>Receipts per ETA submission request (1..500; ETA max is 500 receipts / 1.5 MB).</summary>
+        public static int BillingBatchSize { get; set; } = 100;
+        /// <summary>Concurrent ETA submission requests (1..64).</summary>
+        public static int BillingConcurrency { get; set; } = 8;
+        /// <summary>Rows claimed from the DB per fetch (10..5000). Small chunks limit rows stranded by a crash.</summary>
+        public static int BillingClaimChunk { get; set; } = 500;
     }
 }

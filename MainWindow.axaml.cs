@@ -16,8 +16,8 @@ namespace submitServWinCASH
         private bool _isDarkMode = true;
 
         // Two completely independent workers (own repository/timer/cancellation/stats/log).
-        private readonly SubmitWorker _billingWorker;
-        private readonly SubmitWorker _erlWorker;
+        private readonly BillingPipelineWorker _billingWorker;   // batched, continuous pipeline
+        private readonly SubmitWorker _erlWorker;                 // WinCash: unchanged worker
         private readonly WorkerLog _billingLog;
         private readonly WorkerLog _erlLog;
 
@@ -38,10 +38,9 @@ namespace submitServWinCASH
             _billingLog = new WorkerLog(text => txt_Status_Log.Text = text);
             _erlLog = new WorkerLog(text => txt_ERL_Log.Text = text);
 
-            _billingWorker = new SubmitWorker("Billing", ReceiptSourceConfig.Billing)
+            _billingWorker = new BillingPipelineWorker("Billing")
             {
-                LogTarget = _billingLog,
-                SendEmailAlerts = false
+                LogTarget = _billingLog
             };
             _erlWorker = new SubmitWorker("WinCash", ReceiptSourceConfig.EReceiptLogs)
             {
@@ -79,7 +78,6 @@ namespace submitServWinCASH
             try
             {
                 _erlScheduler.Dispose();
-                _billingWorker.CancelBatch();
                 _erlWorker.CancelBatch();
 
                 if (_erlWorker.IsRunning)
@@ -92,6 +90,19 @@ namespace submitServWinCASH
             catch (Exception ex)
             {
                 Console.WriteLine($"Error while closing: {ex.Message}");
+            }
+
+            try
+            {
+                // Billing: graceful drain - requests already sent finish and their results are written to the DB;
+                // claimed rows that were never sent are released. Wait at most 15 s.
+                if (_billingWorker.IsRunning) _billingWorker.Stop(WorkerChangeReason.Shutdown, "Application closed");
+                else _billingWorker.CancelBatch();
+                Task.WhenAny(_billingWorker.DrainTask, Task.Delay(TimeSpan.FromSeconds(15))).GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error while draining Billing: {ex.Message}");
             }
         }
 
@@ -116,6 +127,7 @@ namespace submitServWinCASH
                 // Apply immediately: new schedule times are evaluated right away, the new
                 // SMTP/recipient values are read by the next alert.
                 _erlScheduler.ApplyConfig();
+                _billingLog.Event($"Billing performance settings saved (batch {AppSettings.BillingBatchSize}, concurrency {AppSettings.BillingConcurrency}, claim chunk {AppSettings.BillingClaimChunk}); they apply at the next Start Billing.");
                 _erlLog.Event("Config saved: " +
                               $"email alerts {(AppSettings.EnableEmailAlerts ? "ON" : "OFF")}, " +
                               $"schedule {AppSettings.ScheduleStartTime} -> {AppSettings.ScheduleStopTime}.");
@@ -173,6 +185,14 @@ namespace submitServWinCASH
         private void ERL_Clear_Click(object sender, RoutedEventArgs e)
         {
             _erlLog.Clear();
+        }
+
+        private static void StopWorker(BillingPipelineWorker worker)
+        {
+            if (worker.IsRunning)
+                worker.Stop(WorkerChangeReason.Manual, "Manual stop by user");
+            else if (worker.IsBatchActive)
+                worker.CancelBatch();
         }
 
         private static void StopWorker(SubmitWorker worker)

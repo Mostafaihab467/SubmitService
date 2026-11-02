@@ -33,6 +33,9 @@ namespace submitServWinCASH.Views
             txtRecipientEmails.Text = AppSettings.RecipientEmails;
             txtScheduleStart.Text = AppSettings.ScheduleStartTime;
             txtScheduleStop.Text = AppSettings.ScheduleStopTime;
+            txtBillingBatch.Text = AppSettings.BillingBatchSize.ToString(CultureInfo.InvariantCulture);
+            txtBillingConcurrency.Text = AppSettings.BillingConcurrency.ToString(CultureInfo.InvariantCulture);
+            txtBillingChunk.Text = AppSettings.BillingClaimChunk.ToString(CultureInfo.InvariantCulture);
         }
 
         private sealed class Values
@@ -44,6 +47,9 @@ namespace submitServWinCASH.Views
             public string Recipients;
             public string Start;
             public string Stop;
+            public int BillingBatch;
+            public int BillingConcurrency;
+            public int BillingChunk;
         }
 
         /// <summary>Validates the form. Returns null (and shows the error) when something is invalid.</summary>
@@ -91,9 +97,18 @@ namespace submitServWinCASH.Views
                 txtError.Text = "Auto-stop time must be a time of day in HH:mm format (e.g. 02:00).";
                 return null;
             }
+            if (!TryInt(txtBillingBatch.Text, 1, 500, out v.BillingBatch)) { txtError.Text = "Receipts / request must be a whole number between 1 and 500."; return null; }
+            if (!TryInt(txtBillingConcurrency.Text, 1, 64, out v.BillingConcurrency)) { txtError.Text = "Concurrent requests must be a whole number between 1 and 64."; return null; }
+            if (!TryInt(txtBillingChunk.Text, 10, 5000, out v.BillingChunk)) { txtError.Text = "DB claim chunk must be a whole number between 10 and 5000."; return null; }
+
             v.Start = start.ToString(@"hh\:mm");
             v.Stop = stop.ToString(@"hh\:mm");
             return v;
+        }
+
+        private static bool TryInt(string text, int min, int max, out int value)
+        {
+            return int.TryParse((text ?? "").Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out value) && value >= min && value <= max;
         }
 
         private static bool IsValidEmail(string text)
@@ -118,6 +133,9 @@ namespace submitServWinCASH.Views
             AppSettings.RecipientEmails = v.Recipients;
             AppSettings.ScheduleStartTime = v.Start;
             AppSettings.ScheduleStopTime = v.Stop;
+            AppSettings.BillingBatchSize = v.BillingBatch;
+            AppSettings.BillingConcurrency = v.BillingConcurrency;
+            AppSettings.BillingClaimChunk = v.BillingChunk;
         }
 
         private void Save_Click(object sender, RoutedEventArgs e)

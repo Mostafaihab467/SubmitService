@@ -1,7 +1,7 @@
 <Window x:Class="submitServWinCASH.Views.ConfigWindow"
         xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="submitServWinCASH - Config" Width="520" Height="600"
+        Title="submitServWinCASH - Config" Width="520" Height="720"
         WindowStartupLocation="CenterOwner" CanResize="False"
         Background="{DynamicResource WindowGradient}">
     <Window.Styles>
@@ -74,6 +74,25 @@
                         <StackPanel Grid.Column="2">
                             <TextBlock Text="Auto-stop time (HH:mm)" Margin="0,0,0,4" Foreground="{DynamicResource LabelForeground}" FontWeight="SemiBold"/>
                             <TextBox x:Name="txtScheduleStop"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <TextBlock Text="Billing Performance (applies at the next Start Billing)" FontSize="14" FontWeight="Bold"
+                               Margin="0,18,0,8" Foreground="{DynamicResource AccentColor}"/>
+                    <TextBlock Text="Receipts are sent to ETA in batches (max 500 receipts / 1.5 MB per request). The 'limit' field is only used by 'One Batch'."
+                               TextWrapping="Wrap" FontSize="11" Margin="0,0,0,10" Foreground="{DynamicResource LabelForeground}"/>
+                    <Grid ColumnDefinitions="*,12,*,12,*" Margin="0,0,0,10">
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="Receipts / request (1-500)" Margin="0,0,0,4" Foreground="{DynamicResource LabelForeground}" FontWeight="SemiBold"/>
+                            <TextBox x:Name="txtBillingBatch"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="Concurrent requests (1-64)" Margin="0,0,0,4" Foreground="{DynamicResource LabelForeground}" FontWeight="SemiBold"/>
+                            <TextBox x:Name="txtBillingConcurrency"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="4">
+                            <TextBlock Text="DB claim chunk (10-5000)" Margin="0,0,0,4" Foreground="{DynamicResource LabelForeground}" FontWeight="SemiBold"/>
+                            <TextBox x:Name="txtBillingChunk"/>
                         </StackPanel>
                     </Grid>
 

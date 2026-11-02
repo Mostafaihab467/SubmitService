@@ -79,7 +79,11 @@ namespace submitServWinCASH.Helpers
                         new XElement("SenderEmail", AppSettings.SenderEmail ?? string.Empty),
                         new XElement("RecipientEmails", AppSettings.RecipientEmails ?? string.Empty),
                         new XElement("ScheduleStartTime", AppSettings.ScheduleStartTime ?? "04:00"),
-                        new XElement("ScheduleStopTime", AppSettings.ScheduleStopTime ?? "02:00")
+                        new XElement("ScheduleStopTime", AppSettings.ScheduleStopTime ?? "02:00"),
+
+                        new XElement("BillingBatchSize", AppSettings.BillingBatchSize.ToString(CultureInfo.InvariantCulture)),
+                        new XElement("BillingConcurrency", AppSettings.BillingConcurrency.ToString(CultureInfo.InvariantCulture)),
+                        new XElement("BillingClaimChunk", AppSettings.BillingClaimChunk.ToString(CultureInfo.InvariantCulture))
                     )
                 );
 
@@ -116,6 +120,17 @@ namespace submitServWinCASH.Helpers
             var stop = GetXmlValue(root, "ScheduleStopTime", "02:00");
             AppSettings.ScheduleStartTime = TryParseTimeOfDay(start, out _) ? start : "04:00";
             AppSettings.ScheduleStopTime = TryParseTimeOfDay(stop, out _) ? stop : "02:00";
+
+            AppSettings.BillingBatchSize = ParseClamped(GetXmlValue(root, "BillingBatchSize", "100"), 100, 1, 500);
+            AppSettings.BillingConcurrency = ParseClamped(GetXmlValue(root, "BillingConcurrency", "8"), 8, 1, 64);
+            AppSettings.BillingClaimChunk = ParseClamped(GetXmlValue(root, "BillingClaimChunk", "500"), 500, 10, 5000);
+        }
+
+        /// <summary>Parses an integer; falls back to <paramref name="fallback"/> if invalid and clamps to [min, max].</summary>
+        public static int ParseClamped(string text, int fallback, int min, int max)
+        {
+            if (!int.TryParse(text?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var v)) v = fallback;
+            return Math.Max(min, Math.Min(max, v));
         }
 
         private static string GetXmlValue(XElement root, string elementName, string defaultValue)
@@ -141,6 +156,10 @@ namespace submitServWinCASH.Helpers
             AppSettings.RecipientEmails = "enterprisebackofficesupport-eg@orange.com";
             AppSettings.ScheduleStartTime = "04:00";
             AppSettings.ScheduleStopTime = "02:00";
+
+            AppSettings.BillingBatchSize = 100;
+            AppSettings.BillingConcurrency = 8;
+            AppSettings.BillingClaimChunk = 500;
         }
     }
 }
