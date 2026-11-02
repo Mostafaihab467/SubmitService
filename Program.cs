@@ -1,7 +1,7 @@
 using Avalonia;
 using System;
 
-namespace submitServWinCASH
+namespace SubmitServ
 {
     internal class Program
     {

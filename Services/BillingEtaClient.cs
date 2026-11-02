@@ -1,5 +1,5 @@
 using Newtonsoft.Json;
-using submitServWinCASH.Models.ETA;
+using SubmitServ.Models.ETA;
 using System;
 using System.Collections.Generic;
 using System.Net;
@@ -9,7 +9,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
-namespace submitServWinCASH.Services
+namespace SubmitServ.Services
 {
     public enum EtaOutcomeKind
     {

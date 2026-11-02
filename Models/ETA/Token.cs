@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 
-namespace submitServWinCASH.Models.ETA
+namespace SubmitServ.Models.ETA
 {
     public class Token
     {

@@ -3,14 +3,14 @@ using System.Globalization;
 using System.IO;
 using System.Xml.Linq;
 using System.Configuration;
-using submitServWinCASH.Models;
+using SubmitServ.Models;
 
-namespace submitServWinCASH.Helpers
+namespace SubmitServ.Helpers
 {
     public static class SettingsManager
     {
-        // NOTE: the folder name is intentionally kept as "SubmitServ" (the name used before the
-        // project was renamed to submitServWinCASH) so the existing settings.xml - including the
+        // NOTE: the settings folder is "SubmitServ" (the original project name, also used by main),
+        // so the existing settings.xml - including the
         // saved DB connection - keeps being used and nothing needs to be migrated.
         private static readonly string AppDataFolder = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), 

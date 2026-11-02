@@ -1,4 +1,4 @@
-namespace submitServWinCASH.Repository
+namespace SubmitServ.Repository
 {
     /// <summary>
     /// Describes one independent receipt source (which stored procedures feed/update it and

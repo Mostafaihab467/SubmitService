@@ -1,4 +1,4 @@
-# submitServWinCASH
+# SubmitServ
 
 Avalonia submit service with two independent workers:
 

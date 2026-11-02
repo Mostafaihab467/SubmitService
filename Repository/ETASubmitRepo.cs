@@ -1,12 +1,12 @@
 ﻿using DEFC.Util.DataValidation;
-using submitServWinCASH.Models.ETA;
+using SubmitServ.Models.ETA;
 using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 
-namespace submitServWinCASH.Repository
+namespace SubmitServ.Repository
 {
    
     public class ETASubmitRepo

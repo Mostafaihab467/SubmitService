@@ -4,7 +4,7 @@ using System.Net;
 using System.Net.Mail;
 using System.Threading.Tasks;
 
-namespace submitServWinCASH.Services
+namespace SubmitServ.Services
 {
     /// <summary>
     /// Sends the worker start/stop alert e-mails through System.Net.Mail.SmtpClient
@@ -49,7 +49,7 @@ namespace submitServWinCASH.Services
             if (!AppSettings.EnableEmailAlerts) return Task.FromResult(false);
 
             var now = DateTime.Now;
-            string subject = $"[submitServWinCASH] {workerName} worker {(started ? "Started" : "Stopped")} - {reason}";
+            string subject = $"[SubmitServ] {workerName} worker {(started ? "Started" : "Stopped")} - {reason}";
             string body = BuildWorkerAlertBody(workerName, started, now, reason, success, failed, total);
             return SendAsync(subject, body, log);
         }

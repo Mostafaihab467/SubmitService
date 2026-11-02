@@ -1,11 +1,11 @@
 ﻿using Newtonsoft.Json;
-using submitServWinCASH.ApiModels;
-using submitServWinCASH.APIModels;
+using SubmitServ.ApiModels;
+using SubmitServ.APIModels;
 using System;
 using System.Net.Http;
 using System.Threading.Tasks;
 
-namespace submitServWinCASH.Helpers
+namespace SubmitServ.Helpers
 {
     public class ResponseResolver<T> where T : class
     {

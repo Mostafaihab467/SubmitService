@@ -1,9 +1,9 @@
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
-using submitServWinCASH.Models.ETA;
-using submitServWinCASH.IRepository.ETA;
-using submitServWinCASH.Models;
-using submitServWinCASH.Repository;
+using SubmitServ.Models.ETA;
+using SubmitServ.IRepository.ETA;
+using SubmitServ.Models;
+using SubmitServ.Repository;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -13,7 +13,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
-namespace submitServWinCASH.Services
+namespace SubmitServ.Services
 {
     /// <summary>A claimed row after parsing (and, when needed, UUID regeneration), ready to be put in a request body.</summary>
     public sealed class PreparedReceipt

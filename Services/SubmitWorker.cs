@@ -1,14 +1,14 @@
 using Avalonia.Threading;
 using Newtonsoft.Json;
-using submitServWinCASH.Models;
-using submitServWinCASH.Repository;
+using SubmitServ.Models;
+using SubmitServ.Repository;
 using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
-namespace submitServWinCASH.Services
+namespace SubmitServ.Services
 {
     public enum WorkerChangeReason
     {

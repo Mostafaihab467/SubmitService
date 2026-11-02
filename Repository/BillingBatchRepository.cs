@@ -8,7 +8,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
-namespace submitServWinCASH.Repository
+namespace SubmitServ.Repository
 {
     /// <summary>One claimed Billing row (only the columns the pipeline needs).</summary>
     public sealed class BillingClaimedRow

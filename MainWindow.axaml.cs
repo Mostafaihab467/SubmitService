@@ -2,14 +2,14 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Media;
-using submitServWinCASH.Helpers;
-using submitServWinCASH.Repository;
-using submitServWinCASH.Services;
-using submitServWinCASH.Views;
+using SubmitServ.Helpers;
+using SubmitServ.Repository;
+using SubmitServ.Services;
+using SubmitServ.Views;
 using System;
 using System.Threading.Tasks;
 
-namespace submitServWinCASH
+namespace SubmitServ
 {
     public partial class MainWindow : Window
     {

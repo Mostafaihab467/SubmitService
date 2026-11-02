@@ -1,5 +1,5 @@
 /* =====================================================================================
-   billing_performance.sql  -  Billing worker performance objects (submitServWinCASH)
+   billing_performance.sql  -  Billing worker performance objects (SubmitServ)
    Target : database TaxTech_Production, table dbo.EReceipt_Logs_Billing
    Scope  : BILLING ONLY. Nothing here touches dbo.EReceipt_Logs (WinCash) or the existing
             procedures (EReceipt_Logs_ForSubmit*, EReceipt_Logs_Submitted*), so WinCash and the

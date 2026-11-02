@@ -2,10 +2,10 @@ using Microsoft.Data.SqlClient;
 using System.Data;
 using System.Net.Http;
 using System.Threading.Tasks;
-using submitServWinCASH.ApiModels;
-using submitServWinCASH.APIModels;
-using submitServWinCASH.Helpers;
-using submitServWinCASH.Models;
+using SubmitServ.ApiModels;
+using SubmitServ.APIModels;
+using SubmitServ.Helpers;
+using SubmitServ.Models;
 using System.Reflection;
 using System.Collections.Generic;
 using System.Data.Common;
@@ -13,7 +13,7 @@ using System;
 using Newtonsoft.Json;
 using DEFC.Util.DataValidation;
 
-namespace submitServWinCASH.Repository
+namespace SubmitServ.Repository
 {
     /// <summary>
     /// Data access for one receipt source. The stored procedures and stats table/filter come from

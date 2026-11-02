@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
 
-namespace submitServWinCASH.Helpers
+namespace SubmitServ.Helpers
 {
     /// <summary>
     /// Simple service container for dependency injection in WPF application

@@ -1,5 +1,5 @@
 using Avalonia.Threading;
-using submitServWinCASH.Repository;
+using SubmitServ.Repository;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -8,7 +8,7 @@ using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 
-namespace submitServWinCASH.Services
+namespace SubmitServ.Services
 {
     /// <summary>
     /// Billing worker as a continuous pipeline (the WinCash worker is still the unchanged <see cref="SubmitWorker"/>):

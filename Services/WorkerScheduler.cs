@@ -1,9 +1,9 @@
 using Avalonia.Threading;
-using submitServWinCASH.Helpers;
+using SubmitServ.Helpers;
 using System;
 using System.Threading.Tasks;
 
-namespace submitServWinCASH.Services
+namespace SubmitServ.Services
 {
     /// <summary>
     /// Daily auto-stop / auto-resume schedule for the WinCash worker (local time).

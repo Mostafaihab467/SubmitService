@@ -1,7 +1,7 @@
-<Window x:Class="submitServWinCASH.Views.ConfigWindow"
+<Window x:Class="SubmitServ.Views.ConfigWindow"
         xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="submitServWinCASH - Config" Width="520" Height="720"
+        Title="Submit Service - Config" Width="520" Height="720"
         WindowStartupLocation="CenterOwner" CanResize="False"
         Background="{DynamicResource WindowGradient}">
     <Window.Styles>

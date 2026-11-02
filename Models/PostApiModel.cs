@@ -1,6 +1,6 @@
 ﻿using Newtonsoft.Json;
 
-namespace submitServWinCASH.ApiModels
+namespace SubmitServ.ApiModels
 {
     public class PostApiModel<T> where T : class
     {

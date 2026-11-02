@@ -1,12 +1,12 @@
 using Avalonia.Controls;
 using Avalonia.Interactivity;
-using submitServWinCASH.Helpers;
-using submitServWinCASH.Services;
+using SubmitServ.Helpers;
+using SubmitServ.Services;
 using System;
 using System.Globalization;
 using System.Net.Mail;
 
-namespace submitServWinCASH.Views
+namespace SubmitServ.Views
 {
     /// <summary>
     /// Dialog to view/edit the email alert settings and the WinCash schedule times.
@@ -175,8 +175,8 @@ namespace submitServWinCASH.Views
                 string error = null;
                 bool ok = await EmailAlertService.SendAsync(
                     v.Server, v.Port, v.Sender, v.Recipients,
-                    "[submitServWinCASH] Test email",
-                    $"This is a test message from submitServWinCASH on {Environment.MachineName} sent at {DateTime.Now:yyyy-MM-dd HH:mm:ss}.",
+                    "[SubmitServ] Test email",
+                    $"This is a test message from SubmitServ on {Environment.MachineName} sent at {DateTime.Now:yyyy-MM-dd HH:mm:ss}.",
                     msg => error = msg);
                 if (ok) txtInfo.Text = "Test email sent.";
                 else txtError.Text = error ?? "Test email was not sent.";

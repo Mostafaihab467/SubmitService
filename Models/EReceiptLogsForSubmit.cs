@@ -4,7 +4,7 @@ using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 
-namespace submitServWinCASH.Models
+namespace SubmitServ.Models
 {
     //public class EReceiptLogsForSubmit
     //{

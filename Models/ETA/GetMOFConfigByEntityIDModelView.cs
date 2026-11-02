@@ -1,5 +1,5 @@
 using System;
-namespace submitServWinCASH.Models.ETA
+namespace SubmitServ.Models.ETA
 {
    public class GetMOFConfigByEntityIDModelView
    {

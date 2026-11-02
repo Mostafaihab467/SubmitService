@@ -1,7 +1,7 @@
 using Avalonia.Controls;
-using submitServWinCASH.Services;
+using SubmitServ.Services;
 
-namespace submitServWinCASH.Views
+namespace SubmitServ.Views
 {
     /// <summary>
     /// Submission statistics panel (Total / Accepted(success) / Rejected / Failed / Rate).

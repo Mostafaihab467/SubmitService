@@ -2,7 +2,7 @@ using Avalonia.Threading;
 using System;
 using System.Collections.Generic;
 
-namespace submitServWinCASH.Services
+namespace SubmitServ.Services
 {
     /// <summary>
     /// Log buffer for one worker. It has two parts that are rendered together:

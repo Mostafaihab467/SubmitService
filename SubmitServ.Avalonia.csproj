@@ -4,8 +4,8 @@
     <TargetFramework>net9.0</TargetFramework>
     <Nullable>disable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
-    <AssemblyName>submitServWinCASH</AssemblyName>
-    <RootNamespace>submitServWinCASH</RootNamespace>
+    <AssemblyName>SubmitServ</AssemblyName>
+    <RootNamespace>SubmitServ</RootNamespace>
     <ApplicationIcon>Assets\app_logo.ico</ApplicationIcon>
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
   </PropertyGroup>
