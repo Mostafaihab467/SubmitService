@@ -2,13 +2,13 @@ using Avalonia;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
 using Microsoft.Extensions.Configuration;
-using SubmitServ.Helpers;
-using SubmitServ.IRepository.ETA;
-using SubmitServ.Repository.ETA;
+using submitServWinCASH.Helpers;
+using submitServWinCASH.IRepository.ETA;
+using submitServWinCASH.Repository.ETA;
 using System;
 using System.Reflection;
 
-namespace SubmitServ
+namespace submitServWinCASH
 {
     public partial class App : Application
     {

@@ -3,9 +3,9 @@ using System.Collections.Generic;
 using System.Net.Http;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
-using SubmitServ.Models;
+using submitServWinCASH.Models;
 
-namespace SubmitServ.Repository
+namespace submitServWinCASH.Repository
 {
     public class GetTokenRepository
     {

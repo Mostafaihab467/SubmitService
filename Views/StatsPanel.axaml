@@ -1,0 +1,69 @@
+<UserControl x:Class="submitServWinCASH.Views.StatsPanel"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+<Border Background="{DynamicResource InputBackground}" 
+                                CornerRadius="6" Padding="12"
+                                BorderThickness="1" BorderBrush="{DynamicResource PanelBorder}">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                
+                                <!-- Title -->
+                                <TextBlock x:Name="txt_StatsTitle" Grid.Row="0" Text="📊 Submission Statistics" FontSize="12" FontWeight="Bold" 
+                                           Margin="0,0,0,8" Foreground="{DynamicResource AccentColor}"/>
+                                
+                                <!-- Stats Grid -->
+                                <Grid Grid.Row="1">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    
+                                    <!-- Total Submitted -->
+                                    <StackPanel Grid.Column="0" HorizontalAlignment="Center">
+                                        <TextBlock Text="Total" FontSize="10" Foreground="{DynamicResource LabelForeground}" 
+                                                   HorizontalAlignment="Center" FontWeight="SemiBold"/>
+                                        <TextBlock x:Name="txt_TotalCount" Text="0" FontSize="20" FontWeight="Bold" 
+                                                   Foreground="#4FC3F7" HorizontalAlignment="Center"/>
+                                    </StackPanel>
+                                    
+                                    <!-- Accepted -->
+                                    <StackPanel Grid.Column="1" HorizontalAlignment="Center">
+                                        <TextBlock Text="✓ Accepted" FontSize="10" Foreground="{DynamicResource LabelForeground}" 
+                                                   HorizontalAlignment="Center" FontWeight="SemiBold"/>
+                                        <TextBlock x:Name="txt_AcceptedCount" Text="0" FontSize="20" FontWeight="Bold" 
+                                                   Foreground="#4CAF50" HorizontalAlignment="Center"/>
+                                    </StackPanel>
+                                    
+                                    <!-- Rejected -->
+                                    <StackPanel Grid.Column="2" HorizontalAlignment="Center">
+                                        <TextBlock Text="✗ Rejected" FontSize="10" Foreground="{DynamicResource LabelForeground}" 
+                                                   HorizontalAlignment="Center" FontWeight="SemiBold"/>
+                                        <TextBlock x:Name="txt_RejectedCount" Text="0" FontSize="20" FontWeight="Bold" 
+                                                   Foreground="#F44336" HorizontalAlignment="Center"/>
+                                    </StackPanel>
+                                    
+                                    <!-- Failed -->
+                                    <StackPanel Grid.Column="3" HorizontalAlignment="Center">
+                                        <TextBlock Text="⚠ Failed" FontSize="10" Foreground="{DynamicResource LabelForeground}" 
+                                                   HorizontalAlignment="Center" FontWeight="SemiBold"/>
+                                        <TextBlock x:Name="txt_FailedCount" Text="0" FontSize="20" FontWeight="Bold" 
+                                                   Foreground="#FF9800" HorizontalAlignment="Center"/>
+                                    </StackPanel>
+                                    
+                                    <!-- Rate -->
+                                    <StackPanel Grid.Column="4" HorizontalAlignment="Center">
+                                        <TextBlock Text="⚡ Rate/s" FontSize="10" Foreground="{DynamicResource LabelForeground}" 
+                                                   HorizontalAlignment="Center" FontWeight="SemiBold"/>
+                                        <TextBlock x:Name="txt_Rate" Text="0.00" FontSize="20" FontWeight="Bold" 
+                                                   Foreground="#9C27B0" HorizontalAlignment="Center"/>
+                                    </StackPanel>
+                                </Grid>
+                            </Grid>
+                        </Border>
+</UserControl>

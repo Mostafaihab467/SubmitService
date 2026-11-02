@@ -1,7 +1,7 @@
 using EReceiptMiddleware.DTO;
 using System.Threading.Tasks;
 
-namespace SubmitServ.IRepository.ETA
+namespace submitServWinCASH.IRepository.ETA
 {
     public interface IEReceiptToolsService
     {

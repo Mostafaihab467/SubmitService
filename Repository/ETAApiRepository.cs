@@ -1,7 +1,7 @@
-using SubmitServ.Models.ETA;
-using SubmitServ.Repository.ETA;
+using submitServWinCASH.Models.ETA;
+using submitServWinCASH.Repository.ETA;
 using Newtonsoft.Json;
-using SubmitServ.IRepository.ETA;
+using submitServWinCASH.IRepository.ETA;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
@@ -13,7 +13,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Threading.Tasks;
 
-namespace SubmitServ.Repository
+namespace submitServWinCASH.Repository
 {
     public class ETAApiRepository
     {
@@ -74,11 +74,11 @@ namespace SubmitServ.Repository
         /// </summary>
         /// <param name="payload">JSON payload string</param>
         /// <returns>First receipt object with all fields</returns>
-        private SubmitServ.Models.EReceiptModel ExtractFirstReceipt(string payload)
+        private submitServWinCASH.Models.EReceiptModel ExtractFirstReceipt(string payload)
         {
             try
             {
-                var receiptsModelObj = JsonConvert.DeserializeObject<SubmitServ.Models.receiptsModel>(payload);
+                var receiptsModelObj = JsonConvert.DeserializeObject<submitServWinCASH.Models.receiptsModel>(payload);
                 if (receiptsModelObj?.receipts != null && receiptsModelObj.receipts.Length > 0)
                 {
                     return receiptsModelObj.receipts[0];
@@ -111,7 +111,7 @@ namespace SubmitServ.Repository
         {
             try
             {
-                var receiptsModel = JsonConvert.DeserializeObject<SubmitServ.Models.receiptsModel>(payload);
+                var receiptsModel = JsonConvert.DeserializeObject<submitServWinCASH.Models.receiptsModel>(payload);
                 if (receiptsModel?.receipts != null && receiptsModel.receipts.Length > 0)
                 {
                     // Clear the UUID and update the date to ISO 8601 format without timezone (minus 4 hours)
@@ -138,7 +138,7 @@ namespace SubmitServ.Repository
         {
             try
             {
-                var receiptsModel = JsonConvert.DeserializeObject<SubmitServ.Models.receiptsModel>(payload);
+                var receiptsModel = JsonConvert.DeserializeObject<submitServWinCASH.Models.receiptsModel>(payload);
                 if (receiptsModel?.receipts != null && receiptsModel.receipts.Length > 0)
                 {
                     receiptsModel.receipts[0].header.uuid = newUuid;
@@ -158,7 +158,7 @@ namespace SubmitServ.Repository
         /// <param name="payloadWithUpdatedDate">Original JSON payload with updated date</param>
         /// <param name="receipt">First receipt object to generate UUID for</param>
         /// <returns>Updated payload with new UUID</returns>
-        private async Task<string> GenerateUuidForReceiptAsync(string payloadWithUpdatedDate, SubmitServ.Models.EReceiptModel receipt)
+        private async Task<string> GenerateUuidForReceiptAsync(string payloadWithUpdatedDate, submitServWinCASH.Models.EReceiptModel receipt)
         {
             try
             {
@@ -171,7 +171,7 @@ namespace SubmitServ.Repository
                 if (uuidResult != null && !string.IsNullOrEmpty(uuidResult.Uuid))
                 {
                     // Update the payload with updated date (not original) with the new UUID
-                    var receiptsModel = JsonConvert.DeserializeObject<SubmitServ.Models.receiptsModel>(payloadWithUpdatedDate);
+                    var receiptsModel = JsonConvert.DeserializeObject<submitServWinCASH.Models.receiptsModel>(payloadWithUpdatedDate);
                     if (receiptsModel?.receipts != null && receiptsModel.receipts.Length > 0)
                     {
                         receiptsModel.receipts[0].header.uuid = uuidResult.Uuid;

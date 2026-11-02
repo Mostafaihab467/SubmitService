@@ -1,0 +1,92 @@
+<Window x:Class="submitServWinCASH.Views.ConfigWindow"
+        xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="submitServWinCASH - Config" Width="520" Height="600"
+        WindowStartupLocation="CenterOwner" CanResize="False"
+        Background="{DynamicResource WindowGradient}">
+    <Window.Styles>
+        <Style Selector="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource TextForeground}"/>
+            <Setter Property="FontFamily" Value="Segoe UI, Arial"/>
+        </Style>
+        <Style Selector="TextBox">
+            <Setter Property="Background" Value="{DynamicResource InputBackground}"/>
+            <Setter Property="Foreground" Value="{DynamicResource InputForeground}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource InputBorder}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="8"/>
+            <Setter Property="FontFamily" Value="Consolas, Courier New"/>
+            <Setter Property="FontSize" Value="11"/>
+        </Style>
+        <Style Selector="CheckBox">
+            <Setter Property="Foreground" Value="{DynamicResource TextForeground}"/>
+        </Style>
+        <Style Selector="Button">
+            <Setter Property="Background" Value="{DynamicResource AccentColor}"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Padding" Value="12,8"/>
+            <Setter Property="FontFamily" Value="Segoe UI, Arial"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+        </Style>
+        <Style Selector="Button:pointerover /template/ ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource AccentHover}"/>
+        </Style>
+        <Style Selector="Button:pressed /template/ ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource AccentPressed}"/>
+        </Style>
+    </Window.Styles>
+
+    <Border Margin="12" Background="{DynamicResource PanelBackground}" CornerRadius="8"
+            BorderThickness="1" BorderBrush="{DynamicResource PanelBorder}" Padding="16">
+        <Grid RowDefinitions="*,Auto">
+            <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto">
+                <StackPanel>
+                    <TextBlock Text="Email Alerts (EReceipt_Logs worker start / stop)" FontSize="14" FontWeight="Bold"
+                               Margin="0,0,0,12" Foreground="{DynamicResource AccentColor}"/>
+
+                    <CheckBox x:Name="chkEnableEmailAlerts" Content="Enable email alerts" Margin="0,0,0,12"/>
+
+                    <TextBlock Text="SMTP server" Margin="0,0,0,4" Foreground="{DynamicResource LabelForeground}" FontWeight="SemiBold"/>
+                    <TextBox x:Name="txtSmtpServer" Margin="0,0,0,10"/>
+
+                    <TextBlock Text="SMTP port" Margin="0,0,0,4" Foreground="{DynamicResource LabelForeground}" FontWeight="SemiBold"/>
+                    <TextBox x:Name="txtSmtpPort" Margin="0,0,0,10"/>
+
+                    <TextBlock Text="Sender email" Margin="0,0,0,4" Foreground="{DynamicResource LabelForeground}" FontWeight="SemiBold"/>
+                    <TextBox x:Name="txtSenderEmail" Margin="0,0,0,10"/>
+
+                    <TextBlock Text="Recipient emails (comma or semicolon separated)" Margin="0,0,0,4" Foreground="{DynamicResource LabelForeground}" FontWeight="SemiBold"/>
+                    <TextBox x:Name="txtRecipientEmails" TextWrapping="Wrap" AcceptsReturn="True" Height="64" Margin="0,0,0,18"/>
+
+                    <TextBlock Text="EReceipt_Logs Worker Schedule (local time)" FontSize="14" FontWeight="Bold"
+                               Margin="0,0,0,8" Foreground="{DynamicResource AccentColor}"/>
+                    <TextBlock Text="The worker runs from the start time until the stop time (next day if the stop time is earlier)."
+                               TextWrapping="Wrap" FontSize="11" Margin="0,0,0,10" Foreground="{DynamicResource LabelForeground}"/>
+
+                    <Grid ColumnDefinitions="*,12,*" Margin="0,0,0,10">
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="Auto-start time (HH:mm)" Margin="0,0,0,4" Foreground="{DynamicResource LabelForeground}" FontWeight="SemiBold"/>
+                            <TextBox x:Name="txtScheduleStart"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="Auto-stop time (HH:mm)" Margin="0,0,0,4" Foreground="{DynamicResource LabelForeground}" FontWeight="SemiBold"/>
+                            <TextBox x:Name="txtScheduleStop"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <TextBlock x:Name="txtError" Text="" TextWrapping="Wrap" Foreground="#F44336" Margin="0,4,0,0"/>
+                    <TextBlock x:Name="txtInfo" Text="" TextWrapping="Wrap" Foreground="#4CAF50" Margin="0,4,0,0"/>
+                </StackPanel>
+            </ScrollViewer>
+
+            <WrapPanel Grid.Row="1" Margin="0,12,0,0" HorizontalAlignment="Right">
+                <Button x:Name="btnTestEmail" Content="Send Test Email" Width="140" Margin="0,0,8,0" Background="#444444" Click="TestEmail_Click"/>
+                <Button x:Name="btnSave" Content="Save" Width="100" Margin="0,0,8,0" Background="#107C10" Click="Save_Click"/>
+                <Button x:Name="btnCancel" Content="Cancel" Width="100" Background="#444444" Click="Cancel_Click"/>
+            </WrapPanel>
+        </Grid>
+    </Border>
+</Window>

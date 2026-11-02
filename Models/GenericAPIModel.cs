@@ -5,7 +5,7 @@ using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 
-namespace SubmitServ.APIModels
+namespace submitServWinCASH.APIModels
 {
     public class GenericApiModel<T> where T : class
     {

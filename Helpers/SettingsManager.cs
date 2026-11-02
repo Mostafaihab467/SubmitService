@@ -1,13 +1,17 @@
 using System;
+using System.Globalization;
 using System.IO;
 using System.Xml.Linq;
 using System.Configuration;
-using SubmitServ.Models;
+using submitServWinCASH.Models;
 
-namespace SubmitServ.Helpers
+namespace submitServWinCASH.Helpers
 {
     public static class SettingsManager
     {
+        // NOTE: the folder name is intentionally kept as "SubmitServ" (the name used before the
+        // project was renamed to submitServWinCASH) so the existing settings.xml - including the
+        // saved DB connection - keeps being used and nothing needs to be migrated.
         private static readonly string AppDataFolder = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), 
             "SubmitServ");
@@ -38,6 +42,9 @@ namespace SubmitServ.Helpers
                     AppSettings.StatusLimit = GetXmlValue(root, "limit", "10");
                     AppSettings.connectionStr = GetXmlValue(root, "server", "Server=localhost;Database=TaxTech_Production;User Id=sa;Password=YourStrong@Passw0rd;TrustServerCertificate=True;MultipleActiveResultSets=true;");
                     AppSettings.qrURL = GetXmlValue(root, "qrURL", "https://invoicing.eta.gov.eg/receipts/search/");
+
+                    // New settings (older settings.xml files simply don't have them -> defaults)
+                    LoadAlertAndScheduleSettings(root);
                 }
                 else
                 {
@@ -64,7 +71,15 @@ namespace SubmitServ.Helpers
                         new XElement("pososversion", AppSettings.pososversion ?? string.Empty),
                         new XElement("limit", AppSettings.StatusLimit ?? "10"),
                         new XElement("server", AppSettings.connectionStr ?? string.Empty),
-                        new XElement("qrURL", AppSettings.qrURL ?? string.Empty)
+                        new XElement("qrURL", AppSettings.qrURL ?? string.Empty),
+
+                        new XElement("EnableEmailAlerts", AppSettings.EnableEmailAlerts ? "true" : "false"),
+                        new XElement("SmtpServer", AppSettings.SmtpServer ?? string.Empty),
+                        new XElement("SmtpPort", AppSettings.SmtpPort.ToString(CultureInfo.InvariantCulture)),
+                        new XElement("SenderEmail", AppSettings.SenderEmail ?? string.Empty),
+                        new XElement("RecipientEmails", AppSettings.RecipientEmails ?? string.Empty),
+                        new XElement("ScheduleStartTime", AppSettings.ScheduleStartTime ?? "04:00"),
+                        new XElement("ScheduleStopTime", AppSettings.ScheduleStopTime ?? "02:00")
                     )
                 );
 
@@ -73,7 +88,34 @@ namespace SubmitServ.Helpers
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"Error saving settings: {ex.Message}");
+                throw;
             }
+        }
+
+        /// <summary>
+        /// Parses an "HH:mm" (or "H:mm") time of day. Returns false for anything else.
+        /// </summary>
+        public static bool TryParseTimeOfDay(string text, out TimeSpan time)
+        {
+            time = TimeSpan.Zero;
+            if (string.IsNullOrWhiteSpace(text)) return false;
+            if (!TimeSpan.TryParseExact(text.Trim(), new[] { @"h\:mm", @"hh\:mm" }, CultureInfo.InvariantCulture, out time))
+                return false;
+            return time >= TimeSpan.Zero && time < TimeSpan.FromHours(24);
+        }
+
+        private static void LoadAlertAndScheduleSettings(XElement root)
+        {
+            AppSettings.EnableEmailAlerts = !string.Equals(GetXmlValue(root, "EnableEmailAlerts", "true"), "false", StringComparison.OrdinalIgnoreCase);
+            AppSettings.SmtpServer = GetXmlValue(root, "SmtpServer", "NC-E2K16MBX-02.MOBCORP.INTRT.COM");
+            AppSettings.SmtpPort = int.TryParse(GetXmlValue(root, "SmtpPort", "25"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var port) && port > 0 && port <= 65535 ? port : 25;
+            AppSettings.SenderEmail = GetXmlValue(root, "SenderEmail", "Ereceipt@orange.com");
+            AppSettings.RecipientEmails = GetXmlValue(root, "RecipientEmails", "enterprisebackofficesupport-eg@orange.com");
+
+            var start = GetXmlValue(root, "ScheduleStartTime", "04:00");
+            var stop = GetXmlValue(root, "ScheduleStopTime", "02:00");
+            AppSettings.ScheduleStartTime = TryParseTimeOfDay(start, out _) ? start : "04:00";
+            AppSettings.ScheduleStopTime = TryParseTimeOfDay(stop, out _) ? stop : "02:00";
         }
 
         private static string GetXmlValue(XElement root, string elementName, string defaultValue)
@@ -91,6 +133,14 @@ namespace SubmitServ.Helpers
             AppSettings.StatusLimit = "10";
             AppSettings.connectionStr = "Server=localhost;Database=TaxTech_Production;User Id=sa;Password=YourStrong@Passw0rd;TrustServerCertificate=True;MultipleActiveResultSets=true;";
             AppSettings.qrURL = "https://invoicing.eta.gov.eg/receipts/search/";
+
+            AppSettings.EnableEmailAlerts = true;
+            AppSettings.SmtpServer = "NC-E2K16MBX-02.MOBCORP.INTRT.COM";
+            AppSettings.SmtpPort = 25;
+            AppSettings.SenderEmail = "Ereceipt@orange.com";
+            AppSettings.RecipientEmails = "enterprisebackofficesupport-eg@orange.com";
+            AppSettings.ScheduleStartTime = "04:00";
+            AppSettings.ScheduleStopTime = "02:00";
         }
     }
 }

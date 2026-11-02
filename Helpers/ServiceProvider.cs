@@ -6,7 +6,7 @@ using MediatR;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
-namespace SubmitServ.Helpers
+namespace submitServWinCASH.Helpers
 {
     public static class ServiceProvider
     {

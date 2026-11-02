@@ -1,80 +1,97 @@
-using Newtonsoft.Json;
-using SubmitServ.Helpers;
-using SubmitServ.Models;
-using SubmitServ.Repository;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading;
-using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Media;
-using Avalonia.Styling;
-using Avalonia.Threading;
-using MediatR;
+using submitServWinCASH.Helpers;
+using submitServWinCASH.Repository;
+using submitServWinCASH.Services;
+using submitServWinCASH.Views;
+using System;
+using System.Threading.Tasks;
 
-namespace SubmitServ
+namespace submitServWinCASH
 {
     public partial class MainWindow : Window
     {
-        private readonly DispatcherTimer _statusTimer;
-        private readonly GetTokenRepository _getTokenRepository = new GetTokenRepository();
-        private readonly EreciptsRepository _ereciptsRepository = new EreciptsRepository();
-        private readonly ETASubmitRepo _etaSubmitRepo = new ETASubmitRepo();
         private bool _isDarkMode = true;
 
-        private static int _dbAcceptedCount = 0;
-        private static int _dbFailedCount = 0;
-        private static bool _isStatsLoadedFromDb = false;
-        private static readonly object _dbStatsLock = new object();
+        // Two completely independent workers (own repository/timer/cancellation/stats/log).
+        private readonly SubmitWorker _billingWorker;
+        private readonly SubmitWorker _erlWorker;
+        private readonly WorkerLog _billingLog;
+        private readonly WorkerLog _erlLog;
 
-        private int _sessionSubmitted = 0;
-        private int _sessionAccepted = 0;
-        private int _sessionRejected = 0;
-        private int _sessionFailed = 0;
-        private DateTime _sessionStartTime;
-        private readonly object _statsLock = new object();
-
-        private CancellationTokenSource _cancellationTokenSource;
-        private readonly object _cancellationLock = new object();
+        // Daily start/stop schedule - applies to the EReceipt_Logs worker only.
+        private readonly WorkerScheduler _erlScheduler;
 
         public MainWindow()
         {
             InitializeComponent();
 
-            _statusTimer = new DispatcherTimer();
-            _statusTimer.Tick += Status_Timer_Tick;
-            _statusTimer.Interval = TimeSpan.FromSeconds(2);
-
             SettingsManager.LoadSettings();
             LoadSettingsToUI();
 
-            LoadInitialStatsFromDatabase();
+            BillingStats.Title = "\U0001F4CA Billing - Submission Statistics";
+            ERLStats.Title = "\U0001F4CA EReceipt_Logs - Submission Statistics";
+
+            _billingLog = new WorkerLog(text => txt_Status_Log.Text = text);
+            _erlLog = new WorkerLog(text => txt_ERL_Log.Text = text);
+
+            _billingWorker = new SubmitWorker("Billing", ReceiptSourceConfig.Billing)
+            {
+                LogTarget = _billingLog,
+                SendEmailAlerts = false
+            };
+            _erlWorker = new SubmitWorker("EReceipt_Logs", ReceiptSourceConfig.EReceiptLogs)
+            {
+                LogTarget = _erlLog,
+                SendEmailAlerts = true   // start/stop e-mails only for the EReceipt_Logs worker
+            };
+
+            _billingWorker.StatsChanged += (w, s) => BillingStats.Update(s);
+            _erlWorker.StatsChanged += (w, s) => ERLStats.Update(s);
+            _billingWorker.StateChanged += (w, started, reason, detail) => UpdateStateLabel(txt_BillingState, started);
+            _erlWorker.StateChanged += (w, started, reason, detail) => UpdateStateLabel(txt_ERLState, started);
+
+            _erlScheduler = new WorkerScheduler(_erlWorker);
+            _erlScheduler.StatusChanged += text => txt_ScheduleInfo.Text = text;
+            txt_ScheduleInfo.Text = _erlScheduler.Describe();
+
+            // Initial stats (read-only SELECT COUNT(*) queries).
+            _ = _billingWorker.RefreshDbCountsAsync();
+            _ = _erlWorker.RefreshDbCountsAsync();
+
+            // Start the scheduler once the window is up: if we launched inside the run window the
+            // EReceipt_Logs worker starts now, otherwise it waits for the start time.
+            Opened += (s, e) => _erlScheduler.Start();
         }
 
-        private async void LoadInitialStatsFromDatabase()
+        private static void UpdateStateLabel(TextBlock label, bool running)
         {
-            if (_isStatsLoadedFromDb) return;
+            label.Text = running ? "Running" : "Stopped";
+            label.Foreground = new SolidColorBrush(Color.Parse(running ? "#4CAF50" : "#F44336"));
+        }
+
+        protected override void OnClosing(WindowClosingEventArgs e)
+        {
+            base.OnClosing(e);
 
             try
             {
-                var acceptedCount = await _ereciptsRepository.GetAcceptedCountAsync();
-                var failedCount = await _ereciptsRepository.GetFailedCountAsync();
+                _erlScheduler.Dispose();
+                _billingWorker.CancelBatch();
+                _erlWorker.CancelBatch();
 
-                lock (_dbStatsLock)
+                if (_erlWorker.IsRunning)
                 {
-                    _dbAcceptedCount = acceptedCount;
-                    _dbFailedCount = failedCount;
-                    _isStatsLoadedFromDb = true;
+                    // Tell the support mailbox that the worker went away. Wait a few seconds at most.
+                    _erlWorker.Stop(WorkerChangeReason.Shutdown, "Application closed");
+                    Task.WhenAny(_erlWorker.PendingAlert, Task.Delay(TimeSpan.FromSeconds(3))).GetAwaiter().GetResult();
                 }
-
-                UpdateStatsDisplay();
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"Error loading initial stats: {ex.Message}");
+                Console.WriteLine($"Error while closing: {ex.Message}");
             }
         }
 
@@ -89,433 +106,80 @@ namespace SubmitServ
             ThemeToggleBtn.Content = _isDarkMode ? "☀️  Light Mode" : "🌙  Dark Mode";
         }
 
-        private async void Start_Status_Service_Click(object sender, RoutedEventArgs e)
+        // ------------------------------------------------------------------ Config dialog
+
+        private async void Config_Click(object sender, RoutedEventArgs e)
+        {
+            var dialog = new ConfigWindow();
+            dialog.SettingsSaved += () =>
+            {
+                // Apply immediately: new schedule times are evaluated right away, the new
+                // SMTP/recipient values are read by the next alert.
+                _erlScheduler.ApplyConfig();
+                _erlLog.Event("Config saved: " +
+                              $"email alerts {(AppSettings.EnableEmailAlerts ? "ON" : "OFF")}, " +
+                              $"schedule {AppSettings.ScheduleStartTime} -> {AppSettings.ScheduleStopTime}.");
+            };
+            await dialog.ShowDialog(this);
+        }
+
+        // ------------------------------------------------------------------ Billing worker
+
+        private async void Billing_Start_Click(object sender, RoutedEventArgs e)
         {
             ApplySettingsFromUi();
-
-            // Reload DB counts so accepted/failed reflect latest data
-            try
-            {
-                var acceptedCount = await _ereciptsRepository.GetAcceptedCountAsync();
-                var failedCount = await _ereciptsRepository.GetFailedCountAsync();
-                lock (_dbStatsLock)
-                {
-                    _dbAcceptedCount = acceptedCount;
-                    _dbFailedCount = failedCount;
-                }
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"Error reloading stats on Start: {ex.Message}");
-            }
-
-            lock (_statsLock)
-            {
-                _sessionSubmitted = 0;
-                _sessionAccepted = 0;
-                _sessionRejected = 0;
-                _sessionFailed = 0;
-                _sessionStartTime = DateTime.Now;
-            }
-            UpdateStatsDisplay();
-
-            lock (_cancellationLock)
-            {
-                _cancellationTokenSource?.Dispose();
-                _cancellationTokenSource = new CancellationTokenSource();
-            }
-
-            _statusTimer.Start();
-            JobMonitor();
+            await _billingWorker.StartAsync(WorkerChangeReason.Manual, "Manual start by user");
         }
 
-        private void JobMonitor()
+        private void Billing_Stop_Click(object sender, RoutedEventArgs e)
         {
-            _statusTimer.IsEnabled = true;
-        }
-
-        private async void Status_Timer_Tick(object sender, EventArgs e)
-        {
-            _statusTimer.IsEnabled = false;
-            await DoSubmitAsync();
-        }
-
-        private async Task DoSubmitAsync()
-        {
-            CancellationToken cancellationToken;
-            lock (_cancellationLock)
-            {
-                cancellationToken = _cancellationTokenSource?.Token ?? CancellationToken.None;
-            }
-
-            if (cancellationToken.IsCancellationRequested)
-            {
-                txt_Status_Log.Text = $"Operation cancelled at {DateTimeOffset.Now}";
-                return;
-            }
-
-            txt_Status_Log.Text = $"Cycle Started: {DateTimeOffset.Now}";
-
-            try
-            {
-                List<EReceiptLogsForSubmit> list = await _ereciptsRepository.GetEReceiptLogsAsync(Convert.ToInt16(AppSettings.StatusLimit));
-
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    txt_Status_Log.Text += $"\n⚠️ Cancelled after fetch.";
-                    return;
-                }
-
-                if (list != null && list.Count > 0)
-                {
-                    txt_Status_Log.Text += $"\nFetched {list.Count} receipts. Starting parallel submittion...";
-
-                    int successCount = 0;
-                    int failCount = 0;
-
-                    using (SemaphoreSlim semaphore = new SemaphoreSlim(6))
-                    {
-                        var tasks = list.Select(async log =>
-                        {
-                            if (cancellationToken.IsCancellationRequested)
-                            {
-                                return;
-                            }
-
-                            try
-                            {
-                                await semaphore.WaitAsync(cancellationToken);
-                            }
-                            catch (OperationCanceledException)
-                            {
-                                return;
-                            }
-
-                            try
-                            {
-                                if (cancellationToken.IsCancellationRequested)
-                                {
-                                    return;
-                                }
-
-                                receiptsModel etaRequest = JsonConvert.DeserializeObject<receiptsModel>(log.ETARequestPayload);
-                                var response = await ETAApiRepository.Get().SendEReceiptSubmitDirect(log.ETARequestPayload);
-
-                                if (cancellationToken.IsCancellationRequested)
-                                {
-                                    return;
-                                }
-
-                                UpdateSubmitResponseDTO updateSubmit = new UpdateSubmitResponseDTO();
-                                updateSubmit.LogID = log.LogID;
-                                updateSubmit.EReceiptID = log.EReceiptID;
-
-                                if (response != null && response.Result != null)
-                                {
-                                    string uuid = "";
-                                    string error = "Unknown response structure";
-
-                                    if (response.Result.acceptedDocuments != null && response.Result.acceptedDocuments.Any())
-                                    {
-                                        uuid = response.Result.acceptedDocuments.FirstOrDefault().uuid;
-                                        updateSubmit.ETAResponsePayload = JsonConvert.SerializeObject(response.Result);
-                                        error = response.error ?? "";
-                                        updateSubmit.Error = error;
-                                        UpdateSubmissionStats(accepted: true, rejected: false, failed: false);
-                                        System.Threading.Interlocked.Increment(ref successCount);
-                                    }
-                                    else if (response.Result.rejectedDocuments != null && response.Result.rejectedDocuments.Any())
-                                    {
-                                        uuid = response.Result.rejectedDocuments.FirstOrDefault().uuid;
-                                        updateSubmit.ETAResponsePayload = JsonConvert.SerializeObject(response.Result);
-                                        error = response.Result.rejectedDocuments.FirstOrDefault().error?.details?.FirstOrDefault()?.message ?? "Rejected";
-                                        UpdateSubmissionStats(accepted: false, rejected: true, failed: false);
-                                        System.Threading.Interlocked.Increment(ref failCount);
-                                    }
-                                    else
-                                    {
-                                        UpdateSubmissionStats(accepted: false, rejected: false, failed: true);
-                                        System.Threading.Interlocked.Increment(ref failCount);
-                                        await _ereciptsRepository.ETALogsAsync(updateSubmit.LogID, updateSubmit.EReceiptID, uuid, "", "", error);
-                                        return;
-                                    }
-
-                                    updateSubmit.ETAUUID = uuid;
-                                    var _dateIssued1 = etaRequest.receipts[0].header.dateTimeIssued;
-                                    if (!_dateIssued1.EndsWith("Z")) _dateIssued1 += "Z";
-                                    updateSubmit.ETAQRCode = $"{AppSettings.qrURL}{uuid}/share/{_dateIssued1}#Total:{etaRequest.receipts[0].itemData.FirstOrDefault().total},IssuerRIN:{etaRequest.receipts[0].seller.rin}";
-                                    updateSubmit.Error = error;
-
-                                    await _ereciptsRepository.ETALogsAsync(updateSubmit.LogID, updateSubmit.EReceiptID, updateSubmit.ETAUUID, updateSubmit.ETAQRCode, updateSubmit.ETAResponsePayload, updateSubmit.Error);
-                                }
-                                else
-                                {
-                                    updateSubmit.ETAUUID = "";
-                                    updateSubmit.ETAQRCode = "";
-                                    updateSubmit.ETAResponsePayload = "";
-                                    updateSubmit.Error = response?.error ?? "Unknown error or null response";
-
-                                    await _ereciptsRepository.ETALogsAsync(updateSubmit.LogID, updateSubmit.EReceiptID, updateSubmit.ETAUUID, updateSubmit.ETAQRCode, updateSubmit.ETAResponsePayload, updateSubmit.Error);
-                                    UpdateSubmissionStats(accepted: false, rejected: false, failed: true);
-                                    System.Threading.Interlocked.Increment(ref failCount);
-                                }
-                            }
-                            catch (OperationCanceledException)
-                            {
-                            }
-                            catch (Exception ex)
-                            {
-                                System.Threading.Interlocked.Increment(ref failCount);
-                                Console.WriteLine($"Error processing receipt {log.EReceiptNumber}: {ex}");
-                            }
-                            finally
-                            {
-                                semaphore.Release();
-                            }
-                        });
-
-                        await Task.WhenAll(tasks);
-                    }
-
-                    if (cancellationToken.IsCancellationRequested)
-                    {
-                        txt_Status_Log.Text += $"\n⚠️ Operation Cancelled by user. {successCount} Success, {failCount} Failed before cancellation.";
-                    }
-                    else
-                    {
-                        txt_Status_Log.Text += $"\nBatch Complete: {successCount} Success, {failCount} Failed.";
-                    }
-                }
-                else
-                {
-                    txt_Status_Log.Text = $"No data to be displayed at {DateTimeOffset.Now}";
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                txt_Status_Log.Text = $"⚠️ Operation Cancelled at {DateTimeOffset.Now}";
-            }
-            catch (Exception ex)
-            {
-                txt_Status_Log.Text = $"System Error: {ex.Message}";
-            }
-            finally
-            {
-                if (!cancellationToken.IsCancellationRequested)
-                {
-                    JobMonitor();
-                }
-            }
-        }
-
-        private void Stop_Click(object sender, RoutedEventArgs e)
-        {
-            _statusTimer.IsEnabled = false;
-
-            lock (_cancellationLock)
-            {
-                if (_cancellationTokenSource != null && !_cancellationTokenSource.IsCancellationRequested)
-                {
-                    _cancellationTokenSource.Cancel();
-                    txt_Status_Log.Text += $"\n⚠️ Cancellation requested - stopping all operations...";
-                }
-            }
-        }
-
-        private void Clear_Click(object sender, RoutedEventArgs e)
-        {
-            txt_Status_Log.Text = "";
+            StopWorker(_billingWorker);
         }
 
         private async void button1_Click(object sender, RoutedEventArgs e)
         {
             ApplySettingsFromUi();
-            await DoSingleBatchAsync();
+            await _billingWorker.RunOneBatchAsync();
         }
 
-        private async Task DoSingleBatchAsync()
+        private void Billing_Clear_Click(object sender, RoutedEventArgs e)
         {
-            CancellationTokenSource batchCts;
-            lock (_cancellationLock)
-            {
-                _cancellationTokenSource?.Dispose();
-                _cancellationTokenSource = new CancellationTokenSource();
-                batchCts = _cancellationTokenSource;
-            }
-            CancellationToken cancellationToken = batchCts.Token;
-
-            // Reload DB counts so accepted/failed reflect latest data
-            try
-            {
-                var acceptedCount = await _ereciptsRepository.GetAcceptedCountAsync();
-                var failedCount = await _ereciptsRepository.GetFailedCountAsync();
-                lock (_dbStatsLock)
-                {
-                    _dbAcceptedCount = acceptedCount;
-                    _dbFailedCount = failedCount;
-                }
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"Error reloading stats on batch: {ex.Message}");
-            }
-
-            lock (_statsLock)
-            {
-                _sessionSubmitted = 0;
-                _sessionAccepted = 0;
-                _sessionRejected = 0;
-                _sessionFailed = 0;
-                _sessionStartTime = DateTime.Now;
-            }
-            UpdateStatsDisplay();
-
-            txt_Status_Log.Text = $"One Batch Started: {DateTimeOffset.Now}";
-
-            try
-            {
-                List<EReceiptLogsForSubmit> list = await _ereciptsRepository.GetEReceiptLogsAsync(Convert.ToInt16(AppSettings.StatusLimit));
-
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    txt_Status_Log.Text += $"\n⚠️ Cancelled after fetch.";
-                    return;
-                }
-
-                if (list != null && list.Count > 0)
-                {
-                    txt_Status_Log.Text += $"\nFetched {list.Count} receipts. Starting parallel submittion...";
-
-                    int successCount = 0;
-                    int failCount = 0;
-
-                    using (SemaphoreSlim semaphore = new SemaphoreSlim(6))
-                    {
-                        var tasks = list.Select(async log =>
-                        {
-                            if (cancellationToken.IsCancellationRequested)
-                            {
-                                return;
-                            }
-
-                            try
-                            {
-                                await semaphore.WaitAsync(cancellationToken);
-                            }
-                            catch (OperationCanceledException)
-                            {
-                                return;
-                            }
-
-                            try
-                            {
-                                if (cancellationToken.IsCancellationRequested)
-                                {
-                                    return;
-                                }
-
-                                receiptsModel etaRequest = JsonConvert.DeserializeObject<receiptsModel>(log.ETARequestPayload);
-                                var response = await ETAApiRepository.Get().SendEReceiptSubmitDirect(log.ETARequestPayload);
-
-                                if (cancellationToken.IsCancellationRequested)
-                                {
-                                    return;
-                                }
-
-                                UpdateSubmitResponseDTO updateSubmit = new UpdateSubmitResponseDTO();
-                                updateSubmit.LogID = log.LogID;
-                                updateSubmit.EReceiptID = log.EReceiptID;
-
-                                if (response != null && response.Result != null)
-                                {
-                                    string uuid = "";
-                                    string error = "Unknown response structure";
-
-                                    if (response.Result.acceptedDocuments != null && response.Result.acceptedDocuments.Any())
-                                    {
-                                        uuid = response.Result.acceptedDocuments.FirstOrDefault().uuid;
-                                        updateSubmit.ETAResponsePayload = JsonConvert.SerializeObject(response.Result);
-                                        error = response.error ?? "";
-                                        updateSubmit.Error = error;
-                                        UpdateSubmissionStats(accepted: true, rejected: false, failed: false);
-                                        System.Threading.Interlocked.Increment(ref successCount);
-                                    }
-                                    else if (response.Result.rejectedDocuments != null && response.Result.rejectedDocuments.Any())
-                                    {
-                                        uuid = response.Result.rejectedDocuments.FirstOrDefault().uuid;
-                                        updateSubmit.ETAResponsePayload = JsonConvert.SerializeObject(response.Result);
-                                        error = response.Result.rejectedDocuments.FirstOrDefault().error?.details?.FirstOrDefault()?.message ?? "Rejected";
-                                        UpdateSubmissionStats(accepted: false, rejected: true, failed: false);
-                                        System.Threading.Interlocked.Increment(ref failCount);
-                                    }
-                                    else
-                                    {
-                                        UpdateSubmissionStats(accepted: false, rejected: false, failed: true);
-                                        System.Threading.Interlocked.Increment(ref failCount);
-                                        await _ereciptsRepository.ETALogsAsync(updateSubmit.LogID, updateSubmit.EReceiptID, uuid, "", "", error);
-                                        return;
-                                    }
-
-                                    updateSubmit.ETAUUID = uuid;
-                                    var _dateIssued2 = etaRequest.receipts[0].header.dateTimeIssued;
-                                    if (!_dateIssued2.EndsWith("Z")) _dateIssued2 += "Z";
-                                    updateSubmit.ETAQRCode = $"{AppSettings.qrURL}{uuid}/share/{_dateIssued2}#Total:{etaRequest.receipts[0].itemData.FirstOrDefault().total},IssuerRIN:{etaRequest.receipts[0].seller.rin}";
-                                    updateSubmit.Error = error;
-
-                                    await _ereciptsRepository.ETALogsAsync(updateSubmit.LogID, updateSubmit.EReceiptID, updateSubmit.ETAUUID, updateSubmit.ETAQRCode, updateSubmit.ETAResponsePayload, updateSubmit.Error);
-                                }
-                                else
-                                {
-                                    updateSubmit.ETAUUID = "";
-                                    updateSubmit.ETAQRCode = "";
-                                    updateSubmit.ETAResponsePayload = "";
-                                    updateSubmit.Error = response?.error ?? "Unknown error or null response";
-
-                                    await _ereciptsRepository.ETALogsAsync(updateSubmit.LogID, updateSubmit.EReceiptID, updateSubmit.ETAUUID, updateSubmit.ETAQRCode, updateSubmit.ETAResponsePayload, updateSubmit.Error);
-                                    UpdateSubmissionStats(accepted: false, rejected: false, failed: true);
-                                    System.Threading.Interlocked.Increment(ref failCount);
-                                }
-                            }
-                            catch (OperationCanceledException)
-                            {
-                            }
-                            catch (Exception ex)
-                            {
-                                System.Threading.Interlocked.Increment(ref failCount);
-                                Console.WriteLine($"Error processing receipt {log.EReceiptNumber}: {ex}");
-                            }
-                            finally
-                            {
-                                semaphore.Release();
-                            }
-                        });
-
-                        await Task.WhenAll(tasks);
-                    }
-
-                    if (cancellationToken.IsCancellationRequested)
-                    {
-                        txt_Status_Log.Text += $"\n⚠️ Batch Cancelled. {successCount} Success, {failCount} Failed before cancellation.";
-                    }
-                    else
-                    {
-                        txt_Status_Log.Text += $"\n✓ Batch Complete: {successCount} Success, {failCount} Failed.";
-                    }
-                }
-                else
-                {
-                    txt_Status_Log.Text = $"No data to process at {DateTimeOffset.Now}";
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                txt_Status_Log.Text = $"⚠️ Batch Cancelled at {DateTimeOffset.Now}";
-            }
-            catch (Exception ex)
-            {
-                txt_Status_Log.Text = $"System Error: {ex.Message}";
-            }
+            _billingLog.Clear();
         }
+
+        // ------------------------------------------------------------------ EReceipt_Logs worker
+
+        private async void ERL_Start_Click(object sender, RoutedEventArgs e)
+        {
+            ApplySettingsFromUi();
+            await _erlWorker.StartAsync(WorkerChangeReason.Manual, "Manual start by user");
+        }
+
+        private void ERL_Stop_Click(object sender, RoutedEventArgs e)
+        {
+            StopWorker(_erlWorker);
+        }
+
+        private async void ERL_OneBatch_Click(object sender, RoutedEventArgs e)
+        {
+            ApplySettingsFromUi();
+            await _erlWorker.RunOneBatchAsync();
+        }
+
+        private void ERL_Clear_Click(object sender, RoutedEventArgs e)
+        {
+            _erlLog.Clear();
+        }
+
+        private static void StopWorker(SubmitWorker worker)
+        {
+            if (worker.IsRunning)
+                worker.Stop(WorkerChangeReason.Manual, "Manual stop by user");
+            else if (worker.IsBatchActive)
+                worker.CancelBatch();
+        }
+
+        // ------------------------------------------------------------------ settings
 
         private void ApplySettingsFromUi()
         {
@@ -545,60 +209,16 @@ namespace SubmitServ
             {
                 ApplySettingsFromUi();
                 SettingsManager.SaveSettings();
-                txt_Status_Log.Text = $"✓ Settings saved successfully at {DateTime.Now:yyyy-MM-dd HH:mm:ss}";
+                var msg = $"Settings saved successfully at {DateTime.Now:yyyy-MM-dd HH:mm:ss}";
+                _billingLog.Event(msg);
+                _erlLog.Event(msg);
             }
             catch (Exception ex)
             {
-                txt_Status_Log.Text = $"✗ Error saving settings: {ex.Message}";
+                var msg = $"Error saving settings: {ex.Message}";
+                _billingLog.Event(msg);
+                _erlLog.Event(msg);
             }
-        }
-
-        private void UpdateStatsDisplay()
-        {
-            Dispatcher.UIThread.Post(() =>
-            {
-                int totalAccepted, totalFailed, totalSubmitted;
-                lock (_dbStatsLock)
-                {
-                    totalAccepted = _dbAcceptedCount;
-                    totalFailed = _dbFailedCount;
-                }
-
-                lock (_statsLock)
-                {
-                    totalAccepted += _sessionAccepted;
-                    totalFailed += _sessionFailed;
-                    totalSubmitted = totalAccepted + totalFailed;
-                }
-
-                txt_TotalCount.Text = totalSubmitted.ToString();
-                txt_AcceptedCount.Text = totalAccepted.ToString();
-                txt_RejectedCount.Text = _sessionRejected.ToString();
-                txt_FailedCount.Text = totalFailed.ToString();
-
-                double rate = 0;
-                lock (_statsLock)
-                {
-                    var elapsed = (DateTime.Now - _sessionStartTime).TotalSeconds;
-                    if (elapsed > 0)
-                    {
-                        rate = _sessionSubmitted / elapsed;
-                    }
-                }
-                txt_Rate.Text = rate.ToString("F2");
-            });
-        }
-
-        private void UpdateSubmissionStats(bool accepted, bool rejected, bool failed)
-        {
-            lock (_statsLock)
-            {
-                _sessionSubmitted++;
-                if (accepted) _sessionAccepted++;
-                else if (rejected) _sessionRejected++;
-                else if (failed) _sessionFailed++;
-            }
-            UpdateStatsDisplay();
         }
     }
 }

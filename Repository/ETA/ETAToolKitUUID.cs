@@ -2,12 +2,12 @@ using System.Collections.Generic;
 using EReceiptMiddleware.DTO;
 using MediatR;
 using System.Threading.Tasks;
-using SubmitServ.IRepository.ETA;
+using submitServWinCASH.IRepository.ETA;
 
 
 
 
-namespace SubmitServ.Repository.ETA
+namespace submitServWinCASH.Repository.ETA
 {
 
     public class EReceiptToolsService : IEReceiptToolsService

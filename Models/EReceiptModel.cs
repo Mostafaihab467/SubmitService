@@ -1,6 +1,6 @@
 ﻿using System;
 
-namespace SubmitServ.Models
+namespace submitServWinCASH.Models
 {
     public class receiptsModel
     {

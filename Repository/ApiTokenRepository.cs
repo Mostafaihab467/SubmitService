@@ -2,9 +2,9 @@ using System;
 using System.Net.Http;
 using System.Text;
 using Newtonsoft.Json;
-using SubmitServ.Models;
+using submitServWinCASH.Models;
 
-namespace SubmitServ.Repository
+namespace submitServWinCASH.Repository
 {
     public class ApiTokenRepository
     {

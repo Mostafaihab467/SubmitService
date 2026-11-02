@@ -3,9 +3,9 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
-using SubmitServ.APIModels;
+using submitServWinCASH.APIModels;
 
-namespace SubmitServ.Models
+namespace submitServWinCASH.Models
 {
     public class ETASubmissionAPIResultModel
     {

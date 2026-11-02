@@ -1,4 +1,4 @@
-﻿namespace SubmitServ
+﻿namespace submitServWinCASH
 {
     internal class UpdateSubmitResponseDTO
     {

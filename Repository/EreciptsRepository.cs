@@ -2,10 +2,10 @@ using Microsoft.Data.SqlClient;
 using System.Data;
 using System.Net.Http;
 using System.Threading.Tasks;
-using SubmitServ.ApiModels;
-using SubmitServ.APIModels;
-using SubmitServ.Helpers;
-using SubmitServ.Models;
+using submitServWinCASH.ApiModels;
+using submitServWinCASH.APIModels;
+using submitServWinCASH.Helpers;
+using submitServWinCASH.Models;
 using System.Reflection;
 using System.Collections.Generic;
 using System.Data.Common;
@@ -13,10 +13,28 @@ using System;
 using Newtonsoft.Json;
 using DEFC.Util.DataValidation;
 
-namespace SubmitServ.Repository
+namespace submitServWinCASH.Repository
 {
+    /// <summary>
+    /// Data access for one receipt source. The stored procedures and stats table/filter come from
+    /// <see cref="ReceiptSourceConfig"/>, so the same class serves both the Billing and the
+    /// EReceipt_Logs workers.
+    /// </summary>
     public class EreciptsRepository
     {
+        private readonly ReceiptSourceConfig _source;
+
+        public ReceiptSourceConfig Source => _source;
+
+        /// <summary>Defaults to the Billing source (original behaviour).</summary>
+        public EreciptsRepository() : this(ReceiptSourceConfig.Billing)
+        {
+        }
+
+        public EreciptsRepository(ReceiptSourceConfig source)
+        {
+            _source = source ?? throw new ArgumentNullException(nameof(source));
+        }
 
 
         public async Task<List<EReceiptLogsForSubmit>> GetEReceiptLogsAsync(int limit)
@@ -26,7 +44,7 @@ namespace SubmitServ.Repository
 
             using (SqlConnection connection = new SqlConnection(AppSettings.connectionStr))
             {
-                using (SqlCommand command = new SqlCommand("EReceipt_Logs_ForSubmit_Billing", connection))
+                using (SqlCommand command = new SqlCommand(_source.ForSubmitProcedure, connection))
                 {
                     try
                     {
@@ -63,7 +81,7 @@ namespace SubmitServ.Repository
                                 models.Add(model);
                             }
                         }
-                        System.Console.WriteLine($"GetEReceiptLogsAsync retrieved {models.Count} records.");
+                        System.Console.WriteLine($"[{_source.Name}] GetEReceiptLogsAsync retrieved {models.Count} records.");
                     }
                     catch (Exception ex)
                     {
@@ -71,7 +89,7 @@ namespace SubmitServ.Repository
                         {
                             connection.Close();
                         }
-                        System.Console.WriteLine($"GetEReceiptLogsAsync SQL ERROR: " + ex.ToString());
+                        System.Console.WriteLine($"[{_source.Name}] GetEReceiptLogsAsync SQL ERROR: " + ex.ToString());
                         // Log exception or handle as needed
                     }
                 }
@@ -86,7 +104,7 @@ namespace SubmitServ.Repository
 
             using (SqlConnection connection = new SqlConnection(AppSettings.connectionStr))
             {
-                using (SqlCommand command = new SqlCommand("EReceipt_Logs_Submitted_Billing", connection))
+                using (SqlCommand command = new SqlCommand(_source.SubmittedProcedure, connection))
                 {
                     try
                     {
@@ -101,7 +119,7 @@ namespace SubmitServ.Repository
 
                         await connection.OpenAsync();
                         int rows = await command.ExecuteNonQueryAsync();
-                        System.Console.WriteLine($"ETALogsAsync executed. LogID={LogID}, EReceiptID={EReceiptID}, Error={Error}, UUID={ETAUUID}, RowsAffected={rows}");
+                        System.Console.WriteLine($"[{_source.Name}] ETALogsAsync executed. LogID={LogID}, EReceiptID={EReceiptID}, Error={Error}, UUID={ETAUUID}, RowsAffected={rows}");
                         connection.Close();
                         return true;
                     }
@@ -111,7 +129,7 @@ namespace SubmitServ.Repository
                         {
                             connection.Close();
                         }
-                        System.Console.WriteLine($"ETALogsAsync EXCEPTION: " + ex.ToString());
+                        System.Console.WriteLine($"[{_source.Name}] ETALogsAsync EXCEPTION: " + ex.ToString());
                         return false;
                     }
                 }
@@ -119,13 +137,13 @@ namespace SubmitServ.Repository
         }
 
         /// <summary>
-        /// Gets the total count of accepted receipts (SubmitStatus = 2 AND EReceiptSource = 2)
+        /// Gets the total count of accepted receipts (SubmitStatus = 2 plus the source's stats filter)
         /// </summary>
         public async Task<int> GetAcceptedCountAsync()
         {
             using (SqlConnection connection = new SqlConnection(AppSettings.connectionStr))
             {
-                using (SqlCommand command = new SqlCommand("SELECT COUNT(*) FROM EReceipt_Logs_Billing WHERE SubmitStatus = 2 AND EReceiptSource = 2", connection))
+                using (SqlCommand command = new SqlCommand(_source.AcceptedCountSql, connection))
                 {
                     try
                     {
@@ -135,6 +153,7 @@ namespace SubmitServ.Repository
                     }
                     catch (Exception ex)
                     {
+                        Console.WriteLine($"[{_source.Name}] Stats query error: {ex.Message}");
                         return 0;
                     }
                 }
@@ -142,13 +161,13 @@ namespace SubmitServ.Repository
         }
 
         /// <summary>
-        /// Gets the total count of failed receipts (SubmitStatus NOT IN (1, 2) AND EReceiptSource = 2)
+        /// Gets the total count of failed receipts (SubmitStatus NOT IN (1, 2) plus the source's stats filter)
         /// </summary>
         public async Task<int> GetFailedCountAsync()
         {
             using (SqlConnection connection = new SqlConnection(AppSettings.connectionStr))
             {
-                using (SqlCommand command = new SqlCommand("SELECT COUNT(*) FROM EReceipt_Logs_Billing WHERE SubmitStatus NOT IN (1, 2) AND EReceiptSource = 2", connection))
+                using (SqlCommand command = new SqlCommand(_source.FailedCountSql, connection))
                 {
                     try
                     {
@@ -158,6 +177,7 @@ namespace SubmitServ.Repository
                     }
                     catch (Exception ex)
                     {
+                        Console.WriteLine($"[{_source.Name}] Stats query error: {ex.Message}");
                         return 0;
                     }
                 }

@@ -1,6 +1,6 @@
-﻿using SubmitServ.Models;
+﻿using submitServWinCASH.Models;
 
-namespace SubmitServ.IRepository
+namespace submitServWinCASH.IRepository
 {
     public interface IGetTokenRepository
     {

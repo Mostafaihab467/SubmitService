@@ -2,7 +2,7 @@
 
 using System;
 
-namespace SubmitServ.Models.ETA
+namespace submitServWinCASH.Models.ETA
 {
      
     public class ReceiptsModel
