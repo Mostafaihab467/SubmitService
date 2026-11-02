@@ -39,11 +39,32 @@ namespace SubmitServ.Services
     /// </summary>
     public sealed class BillingEtaClient
     {
-        public static readonly BillingEtaClient Instance = new BillingEtaClient();
-
+        // NOTE (bug fix): this used to be `public static readonly BillingEtaClient Instance = new BillingEtaClient();`
+        // declared BEFORE the static readonly TimeSpan fields below. Static field initializers run in textual order, so the
+        // constructor saw RequestTimeout == TimeSpan.Zero and HttpClient.Timeout threw ArgumentOutOfRangeException inside the
+        // type initializer ("The type initializer for ... threw an exception"). Now no static initializer can throw:
+        // constants are compile-time values and the instance is created lazily (a failure is NOT cached and is reported
+        // with its real message).
         private const int MaxAttempts = 6;
-        private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(60);
-        private static readonly TimeSpan TokenFailureCache = TimeSpan.FromSeconds(3);
+        private const int RequestTimeoutSeconds = 60;
+        private const int TokenFailureCacheSeconds = 3;
+
+        private static readonly object InstanceLock = new object();
+        private static BillingEtaClient _instance;
+
+        public static BillingEtaClient Instance
+        {
+            get
+            {
+                var existing = Volatile.Read(ref _instance);
+                if (existing != null) return existing;
+                lock (InstanceLock)
+                {
+                    if (_instance == null) _instance = new BillingEtaClient();
+                    return _instance;
+                }
+            }
+        }
 
         private readonly HttpClient _http;
         private readonly SemaphoreSlim _tokenGate = new SemaphoreSlim(1, 1);
@@ -65,7 +86,7 @@ namespace SubmitServ.Services
             };
             _http = new HttpClient(handler, disposeHandler: true)
             {
-                Timeout = RequestTimeout,
+                Timeout = TimeSpan.FromSeconds(RequestTimeoutSeconds),
                 DefaultRequestVersion = HttpVersion.Version20,
                 DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower
             };
@@ -92,7 +113,7 @@ namespace SubmitServ.Services
             {
                 if (_token != null && DateTime.UtcNow < _tokenExpiryUtc) return _token;
 
-                if (DateTime.UtcNow - _lastTokenFailureUtc < TokenFailureCache && _lastTokenError != null)
+                if (DateTime.UtcNow - _lastTokenFailureUtc < TimeSpan.FromSeconds(TokenFailureCacheSeconds) && _lastTokenError != null)
                     throw new HttpRequestException(_lastTokenError);
 
                 try
@@ -166,6 +187,13 @@ namespace SubmitServ.Services
         {
             string lastError = "unknown error";
             int lastStatus = 0;
+
+            var configError = ValidateConfig();
+            if (configError != null)
+            {
+                // Not a receipt problem: nothing is sent, the caller releases the rows and pauses.
+                return new EtaSubmitOutcome { Kind = EtaOutcomeKind.Transient, Error = "Configuration error: " + configError };
+            }
 
             for (int attempt = 1; attempt <= MaxAttempts; attempt++)
             {
@@ -256,6 +284,16 @@ namespace SubmitServ.Services
             }
 
             return new EtaSubmitOutcome { Kind = EtaOutcomeKind.Transient, StatusCode = lastStatus, Error = lastError };
+        }
+
+        /// <summary>Checks the settings the client needs; returns a clear message or null when everything is present.</summary>
+        private static string ValidateConfig()
+        {
+            if (string.IsNullOrWhiteSpace(AppSettings.client_id)) return "client_id is empty (Settings).";
+            if (string.IsNullOrWhiteSpace(AppSettings.client_secret)) return "client_secret is empty (Settings).";
+            if (!Uri.TryCreate(AppSettings.ETATokenURL ?? "", UriKind.Absolute, out _)) return "ETA token URL is not a valid absolute URL.";
+            if (!Uri.TryCreate(AppSettings.ETAApiURL ?? "", UriKind.Absolute, out _)) return "ETA API URL is not a valid absolute URL.";
+            return null;
         }
 
         private static string Truncate(string s)

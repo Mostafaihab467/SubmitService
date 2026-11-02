@@ -35,6 +35,15 @@ namespace SubmitServ.Services
     }
 
     /// <summary>
+    /// An INTERNAL problem (toolkit unavailable / failing, not a bad receipt). The pipeline must NOT mark receipts as
+    /// failed for it: it releases them back to pending and pauses.
+    /// </summary>
+    public sealed class BillingInternalException : Exception
+    {
+        public BillingInternalException(string message) : base(message) { }
+    }
+
+    /// <summary>
     /// Billing-only payload preparation. Compared with the old per-receipt path
     /// (ETAApiRepository.SendEReceiptSubmitDirect) the payload is parsed ONCE (the old code parsed/serialized it
     /// 4-6 times per receipt), the payload is only re-serialized when the UUID really has to be regenerated, and
@@ -51,6 +60,9 @@ namespace SubmitServ.Services
         private static readonly SemaphoreSlim UuidGate = new SemaphoreSlim(UuidParallelism, UuidParallelism);
         private static IEReceiptToolsService _toolsService;
         private static readonly object ResolveLock = new object();
+        // After this many UUID-generation failures in a row the toolkit is considered broken (internal error, rows are released).
+        private const int UuidFailureCircuitBreaker = 5;
+        private static int _uuidFailStreak;
 
         private static IEReceiptToolsService ResolveTools()
         {
@@ -126,6 +138,11 @@ namespace SubmitServ.Services
                 }
 
                 var tools = regenerate ? ResolveTools() : null;
+                if (regenerate && tools == null)
+                {
+                    // Sending a stale receipt unchanged would only get it rejected by ETA - and a rejection is final.
+                    throw new BillingInternalException("UUID regeneration is needed but the ETA toolkit service (IEReceiptToolsService) is not available.");
+                }
                 if (tools != null)
                 {
                     // 1) typed model (same normalisation the old regeneration path applied), uuid cleared, new date
@@ -135,6 +152,7 @@ namespace SubmitServ.Services
 
                     // 2) hash through the toolkit (serialized - see class comment)
                     string newUuid = null;
+                    string uuidProblem = null;
                     try
                     {
                         string hashJson = JsonConvert.SerializeObject(typed);
@@ -143,16 +161,27 @@ namespace SubmitServ.Services
                         {
                             var res = await tools.GenerateUuidFromJson(hashJson).ConfigureAwait(false);
                             if (res != null && !string.IsNullOrEmpty(res.Uuid)) newUuid = res.Uuid;
+                            else uuidProblem = "the toolkit returned no UUID";
                         }
                         finally { UuidGate.Release(); }
                     }
                     catch (Exception ex)
                     {
+                        uuidProblem = ex.Message;
                         Console.WriteLine($"[Billing] UUID generation error for {row.EReceiptNumber}: {ex.Message}");
                     }
 
-                    // old behaviour on failure: keep the updated date with an empty UUID
-                    if (newUuid != null) typed.header.uuid = newUuid;
+                    if (newUuid == null)
+                    {
+                        // Old behaviour sent the receipt with an empty UUID (ETA rejects it). Now: a clear per-receipt failure,
+                        // unless it keeps happening - then the toolkit is broken and nothing is marked failed.
+                        if (Interlocked.Increment(ref _uuidFailStreak) >= UuidFailureCircuitBreaker)
+                            throw new BillingInternalException($"UUID generation failed {UuidFailureCircuitBreaker} times in a row ({uuidProblem}).");
+                        p.PrepareError = "UUID generation failed: " + uuidProblem;
+                        return p;
+                    }
+                    Interlocked.Exchange(ref _uuidFailStreak, 0);
+                    typed.header.uuid = newUuid;
 
                     p.ReceiptJson = JsonConvert.SerializeObject(typed);
                     p.Uuid = typed.header.uuid;
@@ -170,6 +199,10 @@ namespace SubmitServ.Services
 
                 p.ByteCount = Encoding.UTF8.GetByteCount(p.ReceiptJson);
                 return p;
+            }
+            catch (BillingInternalException)
+            {
+                throw;   // not a receipt problem: the pipeline releases the rows instead of failing them
             }
             catch (Exception ex)
             {

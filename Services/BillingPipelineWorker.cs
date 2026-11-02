@@ -158,16 +158,25 @@ namespace SubmitServ.Services
             try { await DrainTask.ConfigureAwait(true); } catch { }
             if (!IsRunning) return; // stopped again while waiting
 
-            var cts = new CancellationTokenSource();
-            _stopCts = cts;
-            _repo.ResetProbes();
-            ResetSession();
+            try
+            {
+                var cts = new CancellationTokenSource();
+                _stopCts = cts;
+                _repo.ResetProbes();
+                ResetSession();
 
-            // DB baseline in the background: Start never waits for the COUNT query.
-            _ = Task.Run(RefreshDbCountsAsync);
+                // DB baseline in the background: Start never waits for the COUNT query.
+                _ = Task.Run(RefreshDbCountsAsync);
 
-            var run = Task.Run(() => RunAsync(oneShot: false, oneShotCount: 0, cts: cts));
-            DrainTask = run;
+                var run = Task.Run(() => RunAsync(oneShot: false, oneShotCount: 0, cts: cts));
+                DrainTask = run;
+            }
+            catch (Exception ex)
+            {
+                IsRunning = false;
+                LogEvent($"{Name} could not start - {ex.GetType().Name}: {ex.Message}");
+                return;
+            }
 
             LogEvent($"{Name} worker STARTED ({detail}). batch={AppSettings.BillingBatchSize}, concurrency={AppSettings.BillingConcurrency}, claim chunk={AppSettings.BillingClaimChunk}.");
             try { StateChanged?.Invoke(this, true, reason, detail); } catch { }
@@ -237,6 +246,7 @@ namespace SubmitServ.Services
             var queue = Channel.CreateUnbounded<BillingClaimedRow>(new UnboundedChannelOptions { SingleWriter = true });
             var results = Channel.CreateUnbounded<List<BillingResult>>(new UnboundedChannelOptions { SingleReader = true });
 
+            bool pipelineFailed = false;
             using (var progressCts = new CancellationTokenSource())
             {
                 var progress = ProgressLoopAsync(progressCts.Token);
@@ -259,7 +269,10 @@ namespace SubmitServ.Services
                 }
                 catch (Exception ex)
                 {
-                    LogEvent($"{Name} pipeline error: {ex.Message}");
+                    pipelineFailed = true;
+                    var root = ex is TypeInitializationException && ex.InnerException != null ? ex.InnerException : ex;
+                    LogEvent($"{Name} pipeline error - {root.GetType().Name}: {root.Message}. Unsent claimed rows are being released.");
+                    stopLocal(cts);
                     try { await ReleaseUnsentAsync(queue.Reader).ConfigureAwait(false); } catch { }
                 }
                 finally
@@ -272,6 +285,21 @@ namespace SubmitServ.Services
                     Interlocked.Decrement(ref _activeRuns);
                 }
             }
+
+            // A fatal pipeline error must not leave the UI saying "Running" while nothing runs.
+            if (pipelineFailed && !oneShot && IsRunning)
+            {
+                IsRunning = false;
+                Dispatcher.UIThread.Post(() =>
+                {
+                    try { StateChanged?.Invoke(this, false, WorkerChangeReason.Manual, "pipeline error - see the log, then Start again"); } catch { }
+                });
+            }
+        }
+
+        private static void stopLocal(CancellationTokenSource cts)
+        {
+            try { cts.Cancel(); } catch { }   // make the other pipeline stages end after a fatal error
         }
 
         /// <summary>At the start of every run: release rows left claimed by a crash, replay results that could not be written.</summary>
@@ -369,6 +397,7 @@ namespace SubmitServ.Services
             while (true)
             {
                 var taken = new List<BillingClaimedRow>(batchSize);
+                var handled = new HashSet<long>();   // LogIDs that already have a result queued or were released
                 try
                 {
                     if (stop.IsCancellationRequested) break;
@@ -386,20 +415,23 @@ namespace SubmitServ.Services
 
                 try
                 {
-                    await ProcessTakenAsync(taken, resultWriter).ConfigureAwait(false);
+                    await ProcessTakenAsync(taken, resultWriter, handled).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
-                    // Never lose rows: anything unexpected is recorded as a failed receipt.
-                    LogEvent($"Unexpected error while submitting a batch: {ex.Message}");
-                    var failed = taken.Select(r => BillingReceiptPreparer.FailedResult(r, "Unexpected error: " + ex.Message)).ToList();
-                    CountResults(failed);
-                    resultWriter.TryWrite(failed);
+                    // An INTERNAL error (not an answer from ETA about a receipt): never mark the receipts as failed
+                    // (SubmitStatus 3 is final). Give every unresolved row back to pending, pause claiming and say why.
+                    var unresolved = taken.Where(r => !handled.Contains(r.LogID)).Select(r => r.LogID).ToList();
+                    var root = ex is TypeInitializationException && ex.InnerException != null ? ex.InnerException : ex;
+                    LogEvent($"Internal error while processing a batch - {root.GetType().Name}: {root.Message}. " +
+                             $"{unresolved.Count} receipt(s) were NOT marked failed; they are released back to pending and claiming pauses for 30 s.");
+                    Volatile.Write(ref _penaltyUntilTicks, DateTime.UtcNow.AddSeconds(30).Ticks);
+                    await ReleaseIdsAsync(unresolved).ConfigureAwait(false);
                 }
             }
         }
 
-        private async Task ProcessTakenAsync(List<BillingClaimedRow> taken, ChannelWriter<List<BillingResult>> resultWriter)
+        private async Task ProcessTakenAsync(List<BillingClaimedRow> taken, ChannelWriter<List<BillingResult>> resultWriter, HashSet<long> handled)
         {
             // 1) prepare (parse once, regenerate UUID only when needed)
             var prepared = new List<PreparedReceipt>(taken.Count);
@@ -414,6 +446,7 @@ namespace SubmitServ.Services
             {
                 CountResults(immediate);
                 resultWriter.TryWrite(immediate);
+                foreach (var r in immediate) handled.Add(r.LogID);
             }
 
             // 2) split by receipt count and size
@@ -446,8 +479,13 @@ namespace SubmitServ.Services
                 {
                     CountResults(res);
                     resultWriter.TryWrite(res);
+                    foreach (var r in res) handled.Add(r.LogID);
                 }
-                if (toRelease.Count > 0) await ReleaseAfterTransientAsync(toRelease).ConfigureAwait(false);
+                if (toRelease.Count > 0)
+                {
+                    await ReleaseAfterTransientAsync(toRelease).ConfigureAwait(false);
+                    foreach (var p in toRelease) handled.Add(p.Row.LogID);
+                }
             }
         }
 
@@ -489,12 +527,18 @@ namespace SubmitServ.Services
             }
         }
 
-        private async Task ReleaseAfterTransientAsync(List<PreparedReceipt> items)
+        private Task ReleaseAfterTransientAsync(List<PreparedReceipt> items)
         {
+            return ReleaseIdsAsync(items.Select(i => i.Row.LogID).ToList());
+        }
+
+        private async Task ReleaseIdsAsync(List<long> ids)
+        {
+            if (ids.Count == 0) return;
             try
             {
-                int n = await _repo.ReleaseAsync(items.Select(i => i.Row.LogID).ToList()).ConfigureAwait(false);
-                if (n < 0) LogEvent($"{items.Count} receipt(s) stay claimed (EReceipt_Logs_Release_Billing is not installed; they will be reset by the stale-claim reset or manually).");
+                int n = await _repo.ReleaseAsync(ids).ConfigureAwait(false);
+                if (n < 0) LogEvent($"{ids.Count} receipt(s) stay claimed (EReceipt_Logs_Release_Billing is not installed; they will be reset by the stale-claim reset or manually).");
                 else LogEvent($"Released {n} receipt(s) back to pending.");
             }
             catch (Exception ex) { LogEvent("Release failed: " + ex.Message); }

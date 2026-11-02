@@ -243,7 +243,7 @@ namespace SubmitServ.Repository
         public async Task<int> ReleaseAsync(IReadOnlyCollection<long> logIds)
         {
             if (logIds == null || logIds.Count == 0) return 0;
-            if (_releaseMissing) return -1;
+            if (_releaseMissing) return await ReleaseInlineAsync(logIds).ConfigureAwait(false);
             try
             {
                 var table = new DataTable();
@@ -266,8 +266,38 @@ namespace SubmitServ.Repository
             catch (SqlException ex) when (IsMissingObject(ex))
             {
                 _releaseMissing = true;
-                return -1;
             }
+
+            // The release proc is not installed yet (sql/billing_performance.sql not applied). Do NOT leave the rows
+            // claimed forever (that is how thousands of rows got stranded before): hand the claim flag back directly.
+            return await ReleaseInlineAsync(logIds).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Fallback for a missing EReceipt_Logs_Release_Billing: clears ONLY the claim flag of rows that are still
+        /// claimed and pending (IsSendTosubmit = 1, SubmitStatus = 1). Ids are numeric (no injection possible).
+        /// </summary>
+        private static async Task<int> ReleaseInlineAsync(IReadOnlyCollection<long> logIds)
+        {
+            int total = 0;
+            var all = logIds.ToList();
+            using (var connection = new SqlConnection(AppSettings.connectionStr))
+            {
+                await connection.OpenAsync().ConfigureAwait(false);
+                for (int i = 0; i < all.Count; i += 500)
+                {
+                    var chunk = all.Skip(i).Take(500);
+                    string sql = "UPDATE dbo.EReceipt_Logs_Billing SET IsSendTosubmit = 0 " +
+                                 "WHERE IsSendTosubmit = 1 AND SubmitStatus = 1 AND EReceiptSource = 2 AND LogID IN (" +
+                                 string.Join(",", chunk.Select(id => id.ToString(System.Globalization.CultureInfo.InvariantCulture))) + ")";
+                    using (var command = new SqlCommand(sql, connection))
+                    {
+                        command.CommandTimeout = 120;
+                        total += await command.ExecuteNonQueryAsync().ConfigureAwait(false);
+                    }
+                }
+            }
+            return total;
         }
 
         /// <summary>
