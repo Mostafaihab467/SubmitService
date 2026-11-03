@@ -35,7 +35,7 @@ namespace SubmitServ.Views
             txtScheduleStop.Text = AppSettings.ScheduleStopTime;
             txtBillingBatch.Text = AppSettings.BillingBatchSize.ToString(CultureInfo.InvariantCulture);
             txtBillingConcurrency.Text = AppSettings.BillingConcurrency.ToString(CultureInfo.InvariantCulture);
-            txtBillingChunk.Text = AppSettings.BillingClaimChunk.ToString(CultureInfo.InvariantCulture);
+            txtBillingChunk.Text = AppSettings.StatusLimit ?? "10";   // read-only here: edit it on the main window
         }
 
         private sealed class Values
@@ -49,7 +49,6 @@ namespace SubmitServ.Views
             public string Stop;
             public int BillingBatch;
             public int BillingConcurrency;
-            public int BillingChunk;
         }
 
         /// <summary>Validates the form. Returns null (and shows the error) when something is invalid.</summary>
@@ -99,7 +98,6 @@ namespace SubmitServ.Views
             }
             if (!TryInt(txtBillingBatch.Text, 1, 500, out v.BillingBatch)) { txtError.Text = "Receipts / request must be a whole number between 1 and 500."; return null; }
             if (!TryInt(txtBillingConcurrency.Text, 1, 64, out v.BillingConcurrency)) { txtError.Text = "Concurrent requests must be a whole number between 1 and 64."; return null; }
-            if (!TryInt(txtBillingChunk.Text, 10, 5000, out v.BillingChunk)) { txtError.Text = "DB claim chunk must be a whole number between 10 and 5000."; return null; }
 
             v.Start = start.ToString(@"hh\:mm");
             v.Stop = stop.ToString(@"hh\:mm");
@@ -135,7 +133,6 @@ namespace SubmitServ.Views
             AppSettings.ScheduleStopTime = v.Stop;
             AppSettings.BillingBatchSize = v.BillingBatch;
             AppSettings.BillingConcurrency = v.BillingConcurrency;
-            AppSettings.BillingClaimChunk = v.BillingChunk;
         }
 
         private void Save_Click(object sender, RoutedEventArgs e)

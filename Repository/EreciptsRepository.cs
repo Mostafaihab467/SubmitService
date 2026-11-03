@@ -161,6 +161,30 @@ namespace SubmitServ.Repository
         }
 
         /// <summary>
+        /// Gets the count of ALL rows of the source (the panel "Total"). Returns -1 on error (caller keeps the old value).
+        /// </summary>
+        public async Task<int> GetTotalCountAsync()
+        {
+            using (SqlConnection connection = new SqlConnection(AppSettings.connectionStr))
+            {
+                using (SqlCommand command = new SqlCommand(_source.TotalCountSql, connection))
+                {
+                    try
+                    {
+                        await connection.OpenAsync();
+                        var result = await command.ExecuteScalarAsync();
+                        return Convert.ToInt32(result);
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine($"[{_source.Name}] Total count query error: {ex.Message}");
+                        return -1;
+                    }
+                }
+            }
+        }
+
+        /// <summary>
         /// Gets the total count of failed receipts (SubmitStatus NOT IN (1, 2) plus the source's stats filter)
         /// </summary>
         public async Task<int> GetFailedCountAsync()

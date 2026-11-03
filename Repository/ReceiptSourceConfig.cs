@@ -44,6 +44,10 @@ namespace SubmitServ.Repository
         public string AcceptedCountSql =>
             $"SELECT COUNT(*) FROM {StatsTable} WHERE SubmitStatus = 2 AND {StatsFilter}";
 
+        /// <summary>SELECT COUNT(*) of ALL rows of the source (pending + claimed + accepted + failed) - the panel "Total".</summary>
+        public string TotalCountSql =>
+            $"SELECT COUNT(*) FROM {StatsTable} WHERE {StatsFilter}";
+
         /// <summary>SELECT COUNT(*) of failed receipts (SubmitStatus NOT IN (1, 2)).</summary>
         public string FailedCountSql =>
             $"SELECT COUNT(*) FROM {StatsTable} WHERE SubmitStatus NOT IN (1, 2) AND {StatsFilter}";

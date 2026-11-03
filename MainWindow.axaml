@@ -92,7 +92,7 @@
                                        Foreground="{DynamicResource LabelForeground}" FontWeight="SemiBold"/>
                             <TextBox x:Name="qrURLText" Text="https://invoicing.eta.gov.eg/receipts/search/" Margin="0,0,0,12" />
 
-                            <TextBlock Text="limit" Margin="0,0,0,4" 
+                            <TextBlock Text="limit  (rows per stored-proc call / batch)" ToolTip.Tip="How many rows ONE call of the fetch stored procedure returns (@CountOfRecoreds). Used by both workers." Margin="0,0,0,4" 
                                        Foreground="{DynamicResource LabelForeground}" FontWeight="SemiBold"/>
                             <TextBox x:Name="Limit" Text="10" Margin="0,0,0,12" />
 

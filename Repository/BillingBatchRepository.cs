@@ -21,6 +21,14 @@ namespace SubmitServ.Repository
 
     public enum BillingOutcome { Accepted, Rejected, Failed }
 
+    /// <summary>Row counts of the Billing source as they are in the DB right now.</summary>
+    public sealed class BillingDbStats
+    {
+        public int Total { get; set; }
+        public int Accepted { get; set; }
+        public int Failed { get; set; }
+    }
+
     /// <summary>Per-receipt result to write back (same values the legacy per-row proc received).</summary>
     public sealed class BillingResult
     {
@@ -135,11 +143,12 @@ namespace SubmitServ.Repository
         /// accepted = SubmitStatus = 2, failed = SubmitStatus NOT IN (1,2), both with EReceiptSource = 2.
         /// Returns null on error (the caller keeps the previous values instead of showing 0).
         /// </summary>
-        public async Task<Tuple<int, int>> GetStatsAsync()
+        public async Task<BillingDbStats> GetStatsAsync()
         {
+            // Total = ALL rows of the source (pending + claimed + accepted + failed); it used to be accepted + failed only.
             const string sql =
-                "SELECT COUNT(CASE WHEN SubmitStatus = 2 THEN 1 END), COUNT(CASE WHEN SubmitStatus NOT IN (1, 2) THEN 1 END) " +
-                "FROM EReceipt_Logs_Billing WHERE EReceiptSource = 2 AND SubmitStatus <> 1";
+                "SELECT COUNT(*), COUNT(CASE WHEN SubmitStatus = 2 THEN 1 END), COUNT(CASE WHEN SubmitStatus NOT IN (1, 2) THEN 1 END) " +
+                "FROM EReceipt_Logs_Billing WHERE EReceiptSource = 2";
             try
             {
                 using (var connection = new SqlConnection(AppSettings.connectionStr))
@@ -150,7 +159,7 @@ namespace SubmitServ.Repository
                     using (var reader = await command.ExecuteReaderAsync().ConfigureAwait(false))
                     {
                         if (await reader.ReadAsync().ConfigureAwait(false))
-                            return Tuple.Create(reader.GetInt32(0), reader.GetInt32(1));
+                            return new BillingDbStats { Total = reader.GetInt32(0), Accepted = reader.GetInt32(1), Failed = reader.GetInt32(2) };
                     }
                 }
             }

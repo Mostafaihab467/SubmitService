@@ -15,7 +15,7 @@ namespace SubmitServ.Services
     ///
     ///   claim (small chunks) --> [queue] --> N submitters --> [results] --> bulk writer
     ///
-    ///  * Claim: pulls <c>BillingClaimChunk</c> rows at a time, only when the queue is running low, and idles only when
+    ///  * Claim: pulls the "limit" number of rows (main window) per stored-procedure call, only when the queue is running low, and idles only when
     ///    there is no pending work (no fixed 2 s gap, no per-batch barrier).
     ///  * Submitters (<c>BillingConcurrency</c>): each takes up to <c>BillingBatchSize</c> rows, prepares them
     ///    (single JSON parse, UUID regeneration only when needed), splits by size (&lt;= ~1.4 MB, &lt;= 500 receipts),
@@ -50,7 +50,10 @@ namespace SubmitServ.Services
         private int _unwritten;
 
         // stats (db baseline + session)
-        private int _dbAccepted, _dbFailed;
+        private int _dbAccepted, _dbFailed, _dbTotal;
+        private int _baseAccepted, _baseFailed;     // session counters already contained in the last DB read
+        private int _statsRefreshing;
+        private bool _statsErrorLogged;
         private int _sessionSubmitted, _sessionAccepted, _sessionRejected, _sessionFailed;
         private DateTime _sessionStart = DateTime.Now;
         private readonly object _statsLock = new object();
@@ -81,8 +84,8 @@ namespace SubmitServ.Services
             DateTime start;
             lock (_statsLock)
             {
-                accepted = _dbAccepted + _sessionAccepted;
-                failed = _dbFailed + _sessionFailed;
+                accepted = _dbAccepted + (_sessionAccepted - _baseAccepted);
+                failed = _dbFailed + (_sessionFailed - _baseFailed);
                 rejected = _sessionRejected;
                 submitted = _sessionSubmitted;
                 start = _sessionStart;
@@ -92,7 +95,7 @@ namespace SubmitServ.Services
             {
                 Accepted = accepted,
                 Failed = failed,
-                Total = accepted + failed,
+                Total = Math.Max(_dbTotal, accepted + failed),   // all rows of the source, not only the processed ones
                 Rejected = rejected,
                 Rate = elapsed > 0 ? submitted / elapsed : 0
             };
@@ -107,19 +110,33 @@ namespace SubmitServ.Services
         /// <summary>Reads the DB baseline (one cheap read-only query). Never blocks Start; keeps old values on error.</summary>
         public async Task RefreshDbCountsAsync()
         {
-            var stats = await _repo.GetStatsAsync().ConfigureAwait(false);
-            if (stats != null)
+            if (Interlocked.Exchange(ref _statsRefreshing, 1) == 1) return;   // one refresh at a time
+            try
             {
-                lock (_statsLock)
+                int sessAccAtStart, sessFailAtStart;
+                lock (_statsLock) { sessAccAtStart = _sessionAccepted; sessFailAtStart = _sessionFailed; }
+
+                var stats = await _repo.GetStatsAsync().ConfigureAwait(false);
+                if (stats != null)
                 {
-                    _dbAccepted = stats.Item1;
-                    _dbFailed = stats.Item2;
+                    lock (_statsLock)
+                    {
+                        _dbAccepted = stats.Accepted;
+                        _dbFailed = stats.Failed;
+                        _dbTotal = stats.Total;
+                        // results counted before the query started are already in the DB numbers
+                        _baseAccepted = sessAccAtStart;
+                        _baseFailed = sessFailAtStart;
+                    }
+                    _statsErrorLogged = false;
+                }
+                else if (!_statsErrorLogged)
+                {
+                    _statsErrorLogged = true;
+                    LogEvent("Could not read the Billing statistics from the DB (keeping previous values).");
                 }
             }
-            else
-            {
-                LogEvent("Could not read the Billing statistics from the DB (keeping previous values).");
-            }
+            finally { Interlocked.Exchange(ref _statsRefreshing, 0); }
             PushStats();
         }
 
@@ -128,6 +145,7 @@ namespace SubmitServ.Services
             lock (_statsLock)
             {
                 _sessionSubmitted = _sessionAccepted = _sessionRejected = _sessionFailed = 0;
+                _baseAccepted = _baseFailed = 0;
                 _sessionStart = DateTime.Now;
             }
             PushStats();
@@ -178,7 +196,7 @@ namespace SubmitServ.Services
                 return;
             }
 
-            LogEvent($"{Name} worker STARTED ({detail}). batch={AppSettings.BillingBatchSize}, concurrency={AppSettings.BillingConcurrency}, claim chunk={AppSettings.BillingClaimChunk}.");
+            LogEvent($"{Name} worker STARTED ({detail}). rows per proc call (limit)={Math.Min(ParseLimit(), 30000)}, receipts per ETA request={AppSettings.BillingBatchSize}, concurrency={AppSettings.BillingConcurrency}.");
             try { StateChanged?.Invoke(this, true, reason, detail); } catch { }
         }
 
@@ -241,7 +259,9 @@ namespace SubmitServ.Services
 
             int concurrency = Math.Max(1, Math.Min(64, AppSettings.BillingConcurrency));
             int batchSize = Math.Max(1, Math.Min(MaxReceiptsPerRequest, AppSettings.BillingBatchSize));
-            int chunk = Math.Max(10, Math.Min(5000, AppSettings.BillingClaimChunk));
+            // The "limit" field of the main window = how many rows ONE call of the claim stored procedure fetches
+            // (@CountOfRecoreds). It used to be ignored by the continuous Billing run (a separate claim-chunk setting was used).
+            int chunk = Math.Min(ParseLimit(), 30000);   // 30000: the legacy proc keeps its rows in a SMALLINT-indexed table variable
 
             var queue = Channel.CreateUnbounded<BillingClaimedRow>(new UnboundedChannelOptions { SingleWriter = true });
             var results = Channel.CreateUnbounded<List<BillingResult>>(new UnboundedChannelOptions { SingleReader = true });
@@ -280,6 +300,7 @@ namespace SubmitServ.Services
                     progressCts.Cancel();
                     try { await progress.ConfigureAwait(false); } catch { }
                     PushStats();
+                    _ = Task.Run(RefreshDbCountsAsync);   // final DB numbers (Total / Success / Failed)
                     var snap = GetSnapshot();
                     Log($"{Name} idle at {DateTimeOffset.Now:HH:mm:ss}. Session: OK {snap.Accepted - _dbAccepted}, rejected {snap.Rejected}, failed {snap.Failed - _dbFailed}.", replace: true);
                     Interlocked.Decrement(ref _activeRuns);
@@ -504,7 +525,28 @@ namespace SubmitServ.Services
             switch (outcome.Kind)
             {
                 case EtaOutcomeKind.Ok:
-                    return BillingReceiptPreparer.MapResponse(group, outcome.Result);
+                {
+                    var unmatched = new List<PreparedReceipt>();
+                    var mapped = BillingReceiptPreparer.MapResponse(group, outcome.Result, unmatched);
+                    if (unmatched.Count > 0)
+                    {
+                        // ETA judged only some receipts of this request (typically it rejects the invalid ones and does not
+                        // process the rest). Receipts without an answer were NOT rejected - send them again, smaller, instead
+                        // of marking them failed. Every retry group is strictly smaller than its parent, so this terminates.
+                        LogEvent($"ETA gave no verdict for {unmatched.Count} of {group.Count} receipt(s) in one request (other receipts of that request were rejected); resubmitting them separately.");
+                        if (unmatched.Count == group.Count)
+                        {
+                            int half = group.Count / 2;
+                            mapped.AddRange(await SubmitGroupAsync(group.GetRange(0, half), toRelease).ConfigureAwait(false));
+                            mapped.AddRange(await SubmitGroupAsync(group.GetRange(half, group.Count - half), toRelease).ConfigureAwait(false));
+                        }
+                        else
+                        {
+                            mapped.AddRange(await SubmitGroupAsync(unmatched, toRelease).ConfigureAwait(false));
+                        }
+                    }
+                    return mapped;
+                }
 
                 case EtaOutcomeKind.Transient:
                     // Not recorded as failed: give the rows back and pause claiming for 30 s.
@@ -615,12 +657,15 @@ namespace SubmitServ.Services
 
         // ---- UI progress (throttled)
 
+        private int _progressTicks;
+
         private async Task ProgressLoopAsync(CancellationToken ct)
         {
             while (!ct.IsCancellationRequested)
             {
                 try { await Task.Delay(500, ct).ConfigureAwait(false); } catch (OperationCanceledException) { break; }
                 PushStats();
+                if (++_progressTicks % 20 == 0) _ = Task.Run(RefreshDbCountsAsync);   // re-read the DB totals about every 10 s
                 var s = GetSnapshot();
                 Log($"{Name} pipeline | claimed {Volatile.Read(ref _claimedTotal)} | queued {Volatile.Read(ref _queued)} | requests in flight {Volatile.Read(ref _inFlight)} | " +
                     $"OK {s.Accepted - _dbAccepted} / rejected {s.Rejected} / failed {s.Failed - _dbFailed} | {s.Rate:F1} receipts/s" +

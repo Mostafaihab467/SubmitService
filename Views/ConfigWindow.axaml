@@ -79,7 +79,7 @@
 
                     <TextBlock Text="Billing Performance (applies at the next Start Billing)" FontSize="14" FontWeight="Bold"
                                Margin="0,18,0,8" Foreground="{DynamicResource AccentColor}"/>
-                    <TextBlock Text="Receipts are sent to ETA in batches (max 500 receipts / 1.5 MB per request). The 'limit' field is only used by 'One Batch'."
+                    <TextBlock Text="Receipts are sent to ETA in batches (max 500 receipts / 1.5 MB per request). The main window 'limit' field is the number of rows fetched per stored-procedure call (@CountOfRecoreds)."
                                TextWrapping="Wrap" FontSize="11" Margin="0,0,0,10" Foreground="{DynamicResource LabelForeground}"/>
                     <Grid ColumnDefinitions="*,12,*,12,*" Margin="0,0,0,10">
                         <StackPanel Grid.Column="0">
@@ -91,8 +91,8 @@
                             <TextBox x:Name="txtBillingConcurrency"/>
                         </StackPanel>
                         <StackPanel Grid.Column="4">
-                            <TextBlock Text="DB claim chunk (10-5000)" Margin="0,0,0,4" Foreground="{DynamicResource LabelForeground}" FontWeight="SemiBold"/>
-                            <TextBox x:Name="txtBillingChunk"/>
+                            <TextBlock Text="Rows per proc call = main window 'limit'" Margin="0,0,0,4" Foreground="{DynamicResource LabelForeground}" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                            <TextBox x:Name="txtBillingChunk" IsEnabled="False" Watermark="set on the main window"/>
                         </StackPanel>
                     </Grid>
 

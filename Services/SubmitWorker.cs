@@ -44,6 +44,7 @@ namespace SubmitServ.Services
 
         private int _dbAccepted;
         private int _dbFailed;
+        private int _dbTotal;
         private readonly object _dbStatsLock = new object();
 
         private int _sessionSubmitted;
@@ -102,11 +103,12 @@ namespace SubmitServ.Services
 
         public StatsSnapshot GetSnapshot()
         {
-            int accepted, failed;
+            int accepted, failed, _dbTotalSnapshot;
             lock (_dbStatsLock)
             {
                 accepted = _dbAccepted;
                 failed = _dbFailed;
+                _dbTotalSnapshot = _dbTotal;
             }
 
             int rejected, submitted;
@@ -128,7 +130,7 @@ namespace SubmitServ.Services
             {
                 Accepted = accepted,
                 Failed = failed,
-                Total = accepted + failed,
+                Total = Math.Max(_dbTotalSnapshot, accepted + failed),   // all rows of the source, not only the processed ones
                 Rejected = rejected,
                 Rate = rate
             };
@@ -145,10 +147,12 @@ namespace SubmitServ.Services
             {
                 var accepted = await _repository.GetAcceptedCountAsync();
                 var failed = await _repository.GetFailedCountAsync();
+                var total = await _repository.GetTotalCountAsync();
                 lock (_dbStatsLock)
                 {
                     _dbAccepted = accepted;
                     _dbFailed = failed;
+                    if (total >= 0) _dbTotal = total;
                 }
             }
             catch (Exception ex)

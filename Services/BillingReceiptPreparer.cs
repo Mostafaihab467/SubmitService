@@ -250,6 +250,16 @@ namespace SubmitServ.Services
         /// <summary>Maps the accepted/rejected documents of one response back to the receipts of that request.</summary>
         public static List<BillingResult> MapResponse(IList<PreparedReceipt> items, SuccessModel response)
         {
+            return MapResponse(items, response, null);
+        }
+
+        /// <summary>
+        /// Same as above. When <paramref name="unmatched"/> is supplied, receipts of a multi-receipt request that ETA
+        /// neither accepted nor rejected (it never judged them - e.g. because other receipts of the same request failed
+        /// validation) are added to that list instead of being turned into final failures; the caller resubmits them.
+        /// </summary>
+        public static List<BillingResult> MapResponse(IList<PreparedReceipt> items, SuccessModel response, List<PreparedReceipt> unmatched)
+        {
             var results = new List<BillingResult>(items.Count);
             var accepted = response.acceptedDocuments ?? new acceptedDocuments[0];
             var rejected = response.rejectedDocuments ?? new rejectedDocuments[0];
@@ -316,19 +326,48 @@ namespace SubmitServ.Services
                         rejectedDocuments = new[] { rej },
                         header = response.header
                     });
-                    result.Error = rej.error?.details?.FirstOrDefault()?.message ?? "Rejected";
+                    result.Error = DescribeRejection(rej);
                 }
                 else
                 {
+                    if (unmatched != null && !item.Solo && items.Count > 1)
+                    {
+                        unmatched.Add(item);   // not judged by ETA: resubmit, do not fail
+                        continue;
+                    }
                     result.Outcome = BillingOutcome.Failed;
                     result.ETAUUID = "";
                     result.ETAQRCode = "";
-                    result.ETAResponsePayload = "";
-                    result.Error = "Unknown response structure";
+                    // keep the raw ETA answer so the cause can be diagnosed later (it used to be stored empty)
+                    result.ETAResponsePayload = JsonConvert.SerializeObject(response);
+                    result.Error = "Unknown response structure: ETA returned no accepted/rejected entry for this receipt";
                 }
                 results.Add(result);
             }
             return results;
+        }
+
+        /// <summary>
+        /// "ArrayItemNotValid @ #/itemData[3]" instead of only "ArrayItemNotValid" (the first detail message is still first,
+        /// so existing text matching keeps working). Several details are joined; length is capped.
+        /// </summary>
+        private static string DescribeRejection(rejectedDocuments rej)
+        {
+            try
+            {
+                var details = rej?.error?.details;
+                if (details != null && details.Length > 0)
+                {
+                    var parts = details.Where(d => d != null && !string.IsNullOrEmpty(d.message))
+                        .Take(5)
+                        .Select(d => string.IsNullOrEmpty(d.propertyPath) ? d.message : d.message + " @ " + d.propertyPath);
+                    var text = string.Join("; ", parts);
+                    if (text.Length > 0) return text.Length > 600 ? text.Substring(0, 600) : text;
+                }
+                if (!string.IsNullOrEmpty(rej?.error?.message)) return rej.error.message;
+            }
+            catch { }
+            return "Rejected";
         }
 
         public static BillingResult FailedResult(BillingClaimedRow row, string error)
