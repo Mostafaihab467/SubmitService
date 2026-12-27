@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Media;
+using Avalonia.Threading;
 using SubmitServ.Helpers;
 using SubmitServ.Repository;
 using SubmitServ.Services;
@@ -45,7 +46,7 @@ namespace SubmitServ
             _erlWorker = new SubmitWorker("WinCash", ReceiptSourceConfig.EReceiptLogs)
             {
                 LogTarget = _erlLog,
-                SendEmailAlerts = true   // start/stop e-mails only for the WinCash worker
+                SendEmailAlerts = false  // e-mails switched off for now (set true for WinCash start/stop mails)
             };
 
             _billingWorker.StatsChanged += (w, s) => BillingStats.Update(s);
@@ -54,6 +55,16 @@ namespace SubmitServ
             _erlWorker.StateChanged += (w, started, reason, detail) => UpdateStateLabel(txt_ERLState, started);
 
             _erlScheduler = new WorkerScheduler(_erlWorker);
+            _erlWorker.DbWriteFailed += (title, message, full) => Dispatcher.UIThread.Post(() =>
+            {
+                if (full)
+                {
+                    // Stop sending: results that cannot be saved must not keep going to ETA.
+                    _erlScheduler.Disarm();
+                    StopWorker(_erlWorker);
+                }
+                ShowAlert(title, message);
+            });
             _erlScheduler.StatusChanged += text => txt_ScheduleInfo.Text = text;
             txt_ScheduleInfo.Text = _erlScheduler.Describe();
 
@@ -63,6 +74,27 @@ namespace SubmitServ
 
             // Nothing starts automatically: both workers are Stopped when the app opens and the
             // WinCash schedule is only armed after the user clicks "Start WinCash".
+        }
+
+        private void ShowAlert(string title, string message)
+        {
+            var ok = new Button { Content = "OK", HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right };
+            var panel = new StackPanel { Margin = new Thickness(20), Spacing = 16 };
+            panel.Children.Add(new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap });
+            panel.Children.Add(ok);
+
+            var dialog = new Window
+            {
+                Title = title,
+                Width = 520,
+                SizeToContent = SizeToContent.Height,
+                CanResize = false,
+                Topmost = true,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Content = panel
+            };
+            ok.Click += (s, e) => dialog.Close();
+            dialog.Show(this);
         }
 
         private static void UpdateStateLabel(TextBlock label, bool running)
@@ -140,6 +172,7 @@ namespace SubmitServ
         private async void Billing_Start_Click(object sender, RoutedEventArgs e)
         {
             ApplySettingsFromUi();
+            if (!ApplyBillingJobId()) return;
             await _billingWorker.StartAsync(WorkerChangeReason.Manual, "Manual start by user");
         }
 
@@ -151,6 +184,7 @@ namespace SubmitServ
         private async void button1_Click(object sender, RoutedEventArgs e)
         {
             ApplySettingsFromUi();
+            if (!ApplyBillingJobId()) return;
             await _billingWorker.RunOneBatchAsync();
         }
 
@@ -164,6 +198,7 @@ namespace SubmitServ
         private async void ERL_Start_Click(object sender, RoutedEventArgs e)
         {
             ApplySettingsFromUi();
+            if (!ApplyWinCashJobId()) return;
             // Arms the daily schedule and starts the worker now (or waits for the start time if
             // clicked during the off window).
             await _erlScheduler.ArmAsync();
@@ -179,6 +214,7 @@ namespace SubmitServ
         private async void ERL_OneBatch_Click(object sender, RoutedEventArgs e)
         {
             ApplySettingsFromUi();
+            if (!ApplyWinCashJobId()) return;
             await _erlWorker.RunOneBatchAsync();
         }
 
@@ -201,6 +237,43 @@ namespace SubmitServ
                 worker.Stop(WorkerChangeReason.Manual, "Manual stop by user");
             else if (worker.IsBatchActive)
                 worker.CancelBatch();
+        }
+
+        // ------------------------------------------------------------------ Job ID filters
+
+        // A running worker keeps the job it started with. A wrong entry blocks the start (it must never mean "all jobs").
+        private bool ApplyBillingJobId()
+        {
+            if (_billingWorker.IsRunning || _billingWorker.IsBatchActive) return true;
+            if (!TryReadJobId(BillingJobId.Text, out var jobId))
+            {
+                ShowAlert("Invalid Job ID", "Billing Job ID must be a whole number, or empty for all jobs.");
+                return false;
+            }
+            _billingWorker.JobId = jobId;
+            _ = _billingWorker.RefreshDbCountsAsync();
+            return true;
+        }
+
+        private bool ApplyWinCashJobId()
+        {
+            if (_erlWorker.IsRunning || _erlWorker.IsBatchActive) return true;
+            if (!TryReadJobId(WinCashJobId.Text, out var jobId))
+            {
+                ShowAlert("Invalid Job ID", "WinCash Job ID must be a whole number, or empty for all jobs.");
+                return false;
+            }
+            _erlWorker.JobId = jobId;
+            return true;
+        }
+
+        private static bool TryReadJobId(string text, out long? jobId)
+        {
+            jobId = null;
+            if (string.IsNullOrWhiteSpace(text)) return true;
+            if (!long.TryParse(text.Trim(), out var value) || value <= 0) return false;
+            jobId = value;
+            return true;
         }
 
         // ------------------------------------------------------------------ settings

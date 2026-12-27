@@ -1,6 +1,8 @@
 using SubmitServ.Models.ETA;
 using SubmitServ.Repository.ETA;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using SubmitServ.Services;
 using SubmitServ.IRepository.ETA;
 using System;
 using System.Collections.Generic;
@@ -25,8 +27,6 @@ namespace SubmitServ.Repository
         private static Token _cachedToken;
         private static DateTime _tokenExpiryTime;
         private static readonly object _tokenLock = new object();
-
-        public int MaxTotalHoursSumittion = 23;
 
         public static ETAApiRepository Get()
         {
@@ -67,125 +67,6 @@ namespace SubmitServ.Repository
                 _etaToolsService = null;
                 return false;
             }
-        }
-
-        /// <summary>
-        /// Extracts the first receipt from the JSON payload
-        /// </summary>
-        /// <param name="payload">JSON payload string</param>
-        /// <returns>First receipt object with all fields</returns>
-        private SubmitServ.Models.EReceiptModel ExtractFirstReceipt(string payload)
-        {
-            try
-            {
-                var receiptsModelObj = JsonConvert.DeserializeObject<SubmitServ.Models.receiptsModel>(payload);
-                if (receiptsModelObj?.receipts != null && receiptsModelObj.receipts.Length > 0)
-                {
-                    return receiptsModelObj.receipts[0];
-                }
-            }
-            catch (Exception)
-            {
-                // If parsing fails, return null and continue with original payload
-            }
-            return null;
-        }
-
-        /// <summary>
-        /// Checks if the receipt date is older than 23 hours from current time
-        /// </summary>
-        /// <param name="receiptDate">The receipt date to check</param>
-        /// <returns>True if date is older than 23 hours</returns>
-        private bool ShouldRegenerateUuid(DateTime receiptDate)
-        {
-            var timeDifference = DateTime.Now - receiptDate;
-            return timeDifference.TotalHours > MaxTotalHoursSumittion;
-        }
-
-        /// <summary>
-        /// Updates the payload by clearing the UUID and updating the date to current time
-        /// </summary>
-        /// <param name="payload">Original JSON payload</param>
-        /// <returns>Updated payload with cleared UUID and current date</returns>
-        private string ClearUuidAndUpdateDate(string payload)
-        {
-            try
-            {
-                var receiptsModel = JsonConvert.DeserializeObject<SubmitServ.Models.receiptsModel>(payload);
-                if (receiptsModel?.receipts != null && receiptsModel.receipts.Length > 0)
-                {
-                    // Clear the UUID and update the date to ISO 8601 format without timezone (minus 4 hours)
-                    receiptsModel.receipts[0].header.uuid = "";
-                    receiptsModel.receipts[0].header.dateTimeIssued = DateTime.Now.AddHours(-4).ToString("yyyy-MM-ddTHH:mm:ss");
-
-                    return JsonConvert.SerializeObject(receiptsModel);
-                }
-            }
-            catch (Exception)
-            {
-                // If parsing fails, return original payload
-            }
-            return payload;
-        }
-
-        /// <summary>
-        /// Updates the payload with the new UUID
-        /// </summary>
-        /// <param name="payload">Original JSON payload</param>
-        /// <param name="newUuid">New UUID to set</param>
-        /// <returns>Updated payload with new UUID</returns>
-        private string UpdatePayloadWithNewUuid(string payload, string newUuid)
-        {
-            try
-            {
-                var receiptsModel = JsonConvert.DeserializeObject<SubmitServ.Models.receiptsModel>(payload);
-                if (receiptsModel?.receipts != null && receiptsModel.receipts.Length > 0)
-                {
-                    receiptsModel.receipts[0].header.uuid = newUuid;
-                    return JsonConvert.SerializeObject(receiptsModel);
-                }
-            }
-            catch (Exception)
-            {
-                // If parsing fails, return original payload
-            }
-            return payload;
-        }
-
-        /// <summary>
-        /// Generates UUID for the first receipt and reconstructs the full payload
-        /// </summary>
-        /// <param name="payloadWithUpdatedDate">Original JSON payload with updated date</param>
-        /// <param name="receipt">First receipt object to generate UUID for</param>
-        /// <returns>Updated payload with new UUID</returns>
-        private async Task<string> GenerateUuidForReceiptAsync(string payloadWithUpdatedDate, SubmitServ.Models.EReceiptModel receipt)
-        {
-            try
-            {
-                // Serialize the receipt directly (not wrapped in a "receipt" property)
-                var receiptJson = JsonConvert.SerializeObject(receipt);
-
-                // Generate UUID using the first receipt
-                var uuidResult = await _etaToolsService.GenerateUuidFromJson(receiptJson);
-
-                if (uuidResult != null && !string.IsNullOrEmpty(uuidResult.Uuid))
-                {
-                    // Update the payload with updated date (not original) with the new UUID
-                    var receiptsModel = JsonConvert.DeserializeObject<SubmitServ.Models.receiptsModel>(payloadWithUpdatedDate);
-                    if (receiptsModel?.receipts != null && receiptsModel.receipts.Length > 0)
-                    {
-                        receiptsModel.receipts[0].header.uuid = uuidResult.Uuid;
-                        return JsonConvert.SerializeObject(receiptsModel);
-                    }
-                }
-
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"Error generating UUID for header: {ex.Message}");
-            }
-
-            return payloadWithUpdatedDate; // Return updated payload if UUID generation fails
         }
 
         public async Task<Token> GetTokenAsync()
@@ -239,7 +120,7 @@ namespace SubmitServ.Repository
                 return token;
             }
         }
-        public async Task<ETASubmissionAPIResultModel> SendEReceiptSubmitDirect(string postData)
+        public async Task<ETASubmissionAPIResultModel> SendEReceiptSubmitDirect(string postData, Func<string, Task> onRebuilt = null)
         {
 
 
@@ -413,87 +294,28 @@ namespace SubmitServ.Repository
 
             #endregion
 
-            // first i will convert the payload into json then take only the header  
-            // Check Here I want To Call Function Here that Will Check The Date of the Current Receipt  if it IS bigger than current Date with 23 hour it will 
-            // Modify it with Date Now then Regenrate UUID 
-            // regenrate UUID work As follow i will call   GenerateUuidFromJson()  from the repo @ETAToolKitUUID.cs pass it the Header i mentioned it will run Hash algorith then  update the UUID but first before apply the generate you discard the UUID feild 8e164dc471746f613fb64abd28bab872926cddc7994398b3c94ecc4548af8e8b  the UUID  = "" that should be before genrate 
+            // Old receipts get a new date and UUID. The caller stores the new payload BEFORE it is sent; if storing
+            // fails the exception goes to the caller and nothing reaches ETA.
+            JObject root = null;
+            try { root = ReceiptRebuilder.Parse(postData); }
+            catch (Exception ex) { Console.WriteLine($"Payload is not valid JSON: {ex.Message}"); }
 
-            // Check if UUID regeneration is needed
-            #region ShouldRegenerateUuid
-            try
+            var stale = (root?["receipts"] as JArray)?.OfType<JObject>().Where(ReceiptRebuilder.NeedsNewUuid).ToList();
+            if (stale != null && stale.Count > 0)
             {
-                var receipt = ExtractFirstReceipt(postData);
-                if (receipt != null && !string.IsNullOrEmpty(receipt.header.dateTimeIssued))
+                try
                 {
-                    // Parse the dateTimeIssued string to DateTime
-                    DateTime issuedDate;
-                    if (DateTime.TryParse(receipt.header.dateTimeIssued, out issuedDate))
-                    {
-                        // Check if we need to regenerate UUID (either because date is old OR UUID is empty)
-                        bool shouldRegenerate = ShouldRegenerateUuid(issuedDate) || string.IsNullOrEmpty(receipt.header.uuid);
-
-                        if (shouldRegenerate)
-                        {
-                            // Log the action
-                            if (ShouldRegenerateUuid(issuedDate))
-                            {
-                                Console.WriteLine($"Updating receipt date from {receipt.header.dateTimeIssued} to {DateTime.Now:yyyy-MM-ddTHH:mm:ss}");
-                            }
-                            else if (string.IsNullOrEmpty(receipt.header.uuid))
-                            {
-                                Console.WriteLine("UUID is empty, generating new UUID");
-                            }
-
-                            // Generate new UUID using header-only approach with updated date
-                            if (TryResolveEtaToolsService())
-                            {
-                                try
-                                {
-                                    // First, clear UUID and update date in the payload
-                                    var payloadWithUpdatedDate = ClearUuidAndUpdateDate(postData);
-
-                                    // Extract the updated receipt with current date
-                                    var updatedReceipt = ExtractFirstReceipt(payloadWithUpdatedDate);
-                                    if (updatedReceipt != null)
-                                    {
-                                        // Generate UUID using the receipt with updated date
-                                        var uuidResult = await GenerateUuidForReceiptAsync(payloadWithUpdatedDate, updatedReceipt);
-
-                                        if (!string.IsNullOrEmpty(uuidResult) && uuidResult != postData)
-                                        {
-                                            postData = uuidResult;
-                                            Console.WriteLine($"Generated new UUID for header with updated date");
-                                        }
-                                        else
-                                        {
-                                            // If UUID generation fails, use the payload with updated date but no UUID
-                                            postData = payloadWithUpdatedDate;
-                                            Console.WriteLine("Warning: UUID generation failed, using payload with updated date");
-                                        }
-                                    }
-                                }
-                                catch (Exception ex)
-                                {
-                                    // If UUID generation throws an exception, log warning but continue with original payload
-                                    Console.WriteLine($"Warning: UUID generation error: {ex.Message}, continuing with original payload");
-                                }
-                            }
-                            else
-                            {
-                                // If EReceiptToolsService is not available, update date but skip UUID generation
-                                //postData = ClearUuidAndUpdateDate(postData);
-                                //Console.WriteLine("Warning: EReceiptToolsService not available, updated date but skipped UUID generation");
-                            }
-                        }
-                    }
+                    if (!TryResolveEtaToolsService()) throw new InvalidOperationException("the ETA toolkit service is not available");
+                    foreach (var receipt in stale)
+                        await ReceiptRebuilder.RebuildAsync(receipt, _etaToolsService);
                 }
+                catch (Exception ex)
+                {
+                    return new ETASubmissionAPIResultModel { IsSuccess = false, NotSent = true, error = "UUID generation failed: " + ex.Message };
+                }
+                postData = root.ToString(Formatting.None);
+                if (onRebuilt != null) await onRebuilt(postData);
             }
-            catch (Exception ex)
-            {
-                // If any error occurs during UUID regeneration, log and continue with original payload
-                Console.WriteLine($"Warning: Error during UUID regeneration: {ex.Message}");
-            }
-            #endregion ShouldRegenerateUuid
 
             ETASubmissionAPIResultModel _Result = new ETASubmissionAPIResultModel();
             Token _Token = new Token();
@@ -525,6 +347,8 @@ namespace SubmitServ.Repository
                         {
                             _Result.IsSuccess = false;
                             _Result.error = $"HTTP {response.StatusCode}: {jsonresponse}";
+                            int status = (int)response.StatusCode;
+                            _Result.NotSent = status == 401 || status == 403 || status == 429 || status == 502 || status == 503;
                             return _Result;
                         }
                     }
@@ -532,6 +356,7 @@ namespace SubmitServ.Repository
 
                 _Result.IsSuccess = false;
                 _Result.error = _Token.error;
+                _Result.NotSent = true;   // no token, nothing was posted
 
             }
             catch (WebException ex)

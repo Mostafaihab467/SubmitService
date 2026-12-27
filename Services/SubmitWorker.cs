@@ -57,6 +57,15 @@ namespace SubmitServ.Services
         public string Name { get; }
         public ReceiptSourceConfig Source { get; }
 
+        /// <summary>Job filter (null = all jobs). Set it only while the worker is idle.</summary>
+        public long? JobId
+        {
+            get => _repository.JobId;
+            set => _repository.JobId = value;
+        }
+
+        private string JobText => JobId.HasValue ? $"JobID {JobId}" : "all jobs";
+
         /// <summary>True between Start and Stop (the cycle timer is armed).</summary>
         public bool IsRunning { get; private set; }
 
@@ -68,6 +77,10 @@ namespace SubmitServ.Services
 
         /// <summary>The UI log this worker writes to (set by the window).</summary>
         public WorkerLog LogTarget { get; set; }
+
+        /// <summary>Raised once per batch when the database cannot be written (title, message, disk full).</summary>
+        public event Action<string, string, bool> DbWriteFailed;
+        private bool _dbAlertRaised;
 
         /// <summary>Raised on every stats change (always on the UI thread).</summary>
         public event Action<SubmitWorker, StatsSnapshot> StatsChanged;
@@ -212,7 +225,7 @@ namespace SubmitServ.Services
             ResetSession();
 
             _timer.Start();
-            LogEvent($"{Name} worker STARTED ({detail}).");
+            LogEvent($"{Name} worker STARTED ({detail}), {JobText}.");
             OnStateChanged(true, reason, detail);
         }
 
@@ -334,11 +347,52 @@ namespace SubmitServ.Services
 
         public bool IsBatchActive => Volatile.Read(ref _activeCycles) > 0;
 
+        /// <summary>Writes one ETA result to the source table (3 attempts); failures are shown in the UI log.</summary>
+        private async Task<bool> SaveResultAsync(EReceiptLogsForSubmit log, string uuid, string qrCode, string responsePayload, string error)
+        {
+            Exception failure = null;
+            for (int attempt = 1; attempt <= 3; attempt++)
+            {
+                if (await _repository.ETALogsAsync(log.LogID, log.EReceiptID, uuid, qrCode, responsePayload, error, ex => failure = ex))
+                    return true;
+
+                if (EreciptsRepository.IsOutOfSpace(failure)) break;   // retrying cannot help
+                if (attempt < 3) await Task.Delay(TimeSpan.FromSeconds(attempt));
+            }
+
+            Log($"\n[!] DB write FAILED for receipt {log.EReceiptNumber} (LogID {log.LogID}, ETA UUID {uuid}): {failure?.Message}");
+            RaiseDbAlert(failure, $"Receipt {log.EReceiptNumber} (LogID {log.LogID}) was sent to ETA but its result is not saved.");
+            return false;
+        }
+
+        private void RaiseDbAlert(Exception ex, string detail)
+        {
+            if (_dbAlertRaised) return;   // one popup per batch, not one per receipt
+            _dbAlertRaised = true;
+
+            bool full = EreciptsRepository.IsOutOfSpace(ex);
+            string title = full ? "Database is FULL - cannot write" : "Cannot write to the database";
+            string message = (full ? "SQL Server has no free space (data file, log file or disk is full)." : "A result could not be saved.")
+                             + $"\n\nDatabase: {EreciptsRepository.TargetDescription()}\n{detail}\n\n{ex?.Message}"
+                             + (full ? "\n\nWinCash is being stopped. Free space, then start it again." : "");
+            DbWriteFailed?.Invoke(title, message, full);
+        }
+
         private async Task ProcessBatchAsync(CancellationToken cancellationToken, string kind)
         {
             try
             {
+                _dbAlertRaised = false;
                 List<EReceiptLogsForSubmit> list = await _repository.GetEReceiptLogsAsync(Convert.ToInt16(AppSettings.StatusLimit));
+
+                if (_repository.LastFetchError != null)
+                {
+                    Exception fetchError = _repository.LastFetchError;
+                    Log($"\n[!] Cannot read/claim receipts on {EreciptsRepository.TargetDescription()}: {fetchError.Message}");
+                    if (EreciptsRepository.IsOutOfSpace(fetchError))
+                        RaiseDbAlert(fetchError, "Nothing was sent to ETA.");
+                    return;
+                }
 
                 if (cancellationToken.IsCancellationRequested)
                 {
@@ -348,10 +402,14 @@ namespace SubmitServ.Services
 
                 if (list != null && list.Count > 0)
                 {
-                    Log($"\nFetched {list.Count} receipts. Starting parallel submittion...");
+                    // Show which job, rows and database this batch uses.
+                    Log($"\nFetched {list.Count} receipts (LogID {list.Min(x => x.LogID)} to {list.Max(x => x.LogID)}) from {EreciptsRepository.TargetDescription()}, {JobText}. Starting parallel submittion...");
 
                     int successCount = 0;
                     int failCount = 0;
+
+                    // Rows that ETA was called for. All other claimed rows go back to pending after the batch.
+                    var handled = new System.Collections.Concurrent.ConcurrentDictionary<long, bool>();
 
                     using (SemaphoreSlim semaphore = new SemaphoreSlim(6))
                     {
@@ -378,14 +436,22 @@ namespace SubmitServ.Services
                                     return;
                                 }
 
-                                receiptsModel etaRequest = JsonConvert.DeserializeObject<receiptsModel>(log.ETARequestPayload);
-                                var response = await ETAApiRepository.Get().SendEReceiptSubmitDirect(log.ETARequestPayload);
-
-                                if (cancellationToken.IsCancellationRequested)
+                                string sentPayload = log.ETARequestPayload;
+                                var response = await ETAApiRepository.Get().SendEReceiptSubmitDirect(log.ETARequestPayload, async newPayload =>
                                 {
+                                    // New date/UUID: stored before sending, so the table holds what ETA receives.
+                                    await _repository.SavePayloadAsync(log.LogID.Value, newPayload);
+                                    sentPayload = newPayload;
+                                });
+                                if (response != null && response.NotSent)
+                                {
+                                    // Left unhandled: it goes back to pending after the batch.
+                                    Log($"\n[!] Receipt {log.EReceiptNumber} not sent: {response.error}");
                                     return;
                                 }
+                                handled[log.LogID.Value] = true;
 
+                                // No cancellation check here: ETA already has the receipt, so the result must be saved.
                                 UpdateSubmitResponseDTO updateSubmit = new UpdateSubmitResponseDTO();
                                 updateSubmit.LogID = log.LogID;
                                 updateSubmit.EReceiptID = log.EReceiptID;
@@ -394,39 +460,42 @@ namespace SubmitServ.Services
                                 {
                                     string uuid = "";
                                     string error = "Unknown response structure";
+                                    bool accepted = false;
 
                                     if (response.Result.acceptedDocuments != null && response.Result.acceptedDocuments.Any())
                                     {
                                         uuid = response.Result.acceptedDocuments.FirstOrDefault().uuid;
                                         updateSubmit.ETAResponsePayload = JsonConvert.SerializeObject(response.Result);
                                         error = response.error ?? "";
-                                        updateSubmit.Error = error;
-                                        UpdateSubmissionStats(accepted: true, rejected: false, failed: false);
-                                        Interlocked.Increment(ref successCount);
+                                        accepted = true;
                                     }
                                     else if (response.Result.rejectedDocuments != null && response.Result.rejectedDocuments.Any())
                                     {
                                         uuid = response.Result.rejectedDocuments.FirstOrDefault().uuid;
                                         updateSubmit.ETAResponsePayload = JsonConvert.SerializeObject(response.Result);
-                                        error = response.Result.rejectedDocuments.FirstOrDefault().error?.details?.FirstOrDefault()?.message ?? "Rejected";
-                                        UpdateSubmissionStats(accepted: false, rejected: true, failed: false);
-                                        Interlocked.Increment(ref failCount);
+                                        error = response.Result.rejectedDocuments.FirstOrDefault().error?.details?.FirstOrDefault()?.message;
+                                        if (string.IsNullOrWhiteSpace(error)) error = "Rejected";   // empty would be saved as accepted
                                     }
                                     else
                                     {
+                                        bool stored = await SaveResultAsync(log, uuid, "", "", error);
                                         UpdateSubmissionStats(accepted: false, rejected: false, failed: true);
                                         Interlocked.Increment(ref failCount);
-                                        await _repository.ETALogsAsync(updateSubmit.LogID, updateSubmit.EReceiptID, uuid, "", "", error);
+                                        if (!stored) Console.WriteLine($"[{Name}] LogID={log.LogID} not saved.");
                                         return;
                                     }
 
                                     updateSubmit.ETAUUID = uuid;
-                                    var dateIssued = etaRequest.receipts[0].header.dateTimeIssued;
-                                    if (!dateIssued.EndsWith("Z")) dateIssued += "Z";
-                                    updateSubmit.ETAQRCode = $"{AppSettings.qrURL}{uuid}/share/{dateIssued}#Total:{etaRequest.receipts[0].itemData.FirstOrDefault().total},IssuerRIN:{etaRequest.receipts[0].seller.rin}";
+                                    // Null-safe: a missing field must not stop the result from being saved.
+                                    updateSubmit.ETAQRCode = ReceiptRebuilder.BuildQr(ReceiptRebuilder.FirstReceipt(sentPayload), uuid);
                                     updateSubmit.Error = error;
 
-                                    await _repository.ETALogsAsync(updateSubmit.LogID, updateSubmit.EReceiptID, updateSubmit.ETAUUID, updateSubmit.ETAQRCode, updateSubmit.ETAResponsePayload, updateSubmit.Error);
+                                    // Count only after the database write, so the panel matches the table.
+                                    bool saved = await SaveResultAsync(log, updateSubmit.ETAUUID, updateSubmit.ETAQRCode, updateSubmit.ETAResponsePayload, updateSubmit.Error);
+                                    accepted &= saved;
+                                    UpdateSubmissionStats(accepted: accepted, rejected: saved && !accepted, failed: !saved);
+                                    if (accepted) Interlocked.Increment(ref successCount);
+                                    else Interlocked.Increment(ref failCount);
                                 }
                                 else
                                 {
@@ -435,7 +504,7 @@ namespace SubmitServ.Services
                                     updateSubmit.ETAResponsePayload = "";
                                     updateSubmit.Error = response?.error ?? "Unknown error or null response";
 
-                                    await _repository.ETALogsAsync(updateSubmit.LogID, updateSubmit.EReceiptID, updateSubmit.ETAUUID, updateSubmit.ETAQRCode, updateSubmit.ETAResponsePayload, updateSubmit.Error);
+                                    await SaveResultAsync(log, updateSubmit.ETAUUID, updateSubmit.ETAQRCode, updateSubmit.ETAResponsePayload, updateSubmit.Error);
                                     UpdateSubmissionStats(accepted: false, rejected: false, failed: true);
                                     Interlocked.Increment(ref failCount);
                                 }
@@ -447,6 +516,8 @@ namespace SubmitServ.Services
                             {
                                 Interlocked.Increment(ref failCount);
                                 Console.WriteLine($"[{Name}] Error processing receipt {log.EReceiptNumber}: {ex}");
+                                Log($"\n[!] Receipt {log.EReceiptNumber}: {ex.GetBaseException().Message}");
+                                if (EreciptsRepository.IsOutOfSpace(ex)) RaiseDbAlert(ex, $"Receipt {log.EReceiptNumber} was not sent to ETA.");
                             }
                             finally
                             {
@@ -455,6 +526,13 @@ namespace SubmitServ.Services
                         });
 
                         await Task.WhenAll(tasks);
+                    }
+
+                    var unsent = list.Where(x => !handled.ContainsKey(x.LogID.Value)).Select(x => x.LogID.Value).ToList();
+                    if (unsent.Count > 0)
+                    {
+                        try { Log($"\n[!] {await _repository.ReleaseAsync(unsent)} unsent receipts put back to pending."); }
+                        catch (Exception ex) { Log($"\n[!] Could not put {unsent.Count} unsent receipts back to pending: {ex.Message}"); }
                     }
 
                     if (cancellationToken.IsCancellationRequested)
@@ -468,7 +546,7 @@ namespace SubmitServ.Services
                 }
                 else
                 {
-                    Log($"No data to process at {DateTimeOffset.Now}", replace: true);
+                    Log($"No data to process ({JobText}) at {DateTimeOffset.Now}", replace: true);
                 }
             }
             catch (OperationCanceledException)

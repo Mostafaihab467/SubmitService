@@ -4,8 +4,8 @@ Avalonia submit service with two independent workers:
 
 | Worker | For-submit proc | Submitted proc | Stats table / filter |
 |---|---|---|---|
-| Billing | `EReceipt_Logs_ForSubmit_Billing` | `EReceipt_Logs_Submitted_Billing` | `EReceipt_Logs_Billing`, `EReceiptSource = 2` |
-| WinCash (EReceipt_Logs table) | `EReceipt_Logs_ForSubmit` | `EReceipt_Logs_Submitted` | `EReceipt_Logs`, `EReceiptSource = 1 AND IsWincashSubmit = 1` |
+| Billing | EF LINQ (`ReceiptStore`) | EF LINQ (`ReceiptStore`) | `EReceipt_Logs_Billing`, `EReceiptSource = 2` |
+| WinCash (EReceipt_Logs table) | EF LINQ (`ReceiptStore`) | EF LINQ (`ReceiptStore`) | `EReceipt_Logs`, `EReceiptSource = 1 AND IsWincashSubmit = 1` |
 
 Each worker has its own Start/Stop buttons, log and statistics panel (Success = `SubmitStatus = 2`,
 Failed = `SubmitStatus NOT IN (1,2)`, Total = Success + Failed).
@@ -33,13 +33,13 @@ connection keeps working). New keys: `EnableEmailAlerts`, `SmtpServer`, `SmtpPor
 
 The Billing worker (`Services/BillingPipelineWorker.cs`) is a continuous pipeline: **claim -> queue -> N concurrent submitters -> bulk writer**.
 
-* Receipts are sent to ETA in **batches** (default 100 receipts per request, hard limits 500 receipts / ~1.4 MB), results are mapped back per receipt and written to the DB with **one bulk call per flush** (`EReceipt_Logs_Submitted_Billing_Bulk`).
+* Receipts are sent to ETA in **batches** (default 100 receipts per request, hard limits 500 receipts / ~1.4 MB), results are mapped back per receipt and written to the DB in **one Entity Framework transaction per flush**.
 * Concurrency, batch size and claim chunk are configurable in **Config -> Billing Performance** (defaults 8 / 100 / 500, applied at the next *Start Billing*). The `limit` setting only caps **One Batch**.
-* **Stop Billing is graceful**: requests already sent finish and are written to the DB, claimed-but-unsent rows are released (`EReceipt_Logs_Release_Billing`). Rows claimed more than 30 min ago by a crashed run are released at the next Start. Results that could not be written (DB down) are kept in `%APPDATA%\SubmitServ\billing_unwritten.jsonl` and replayed at the next Start.
+* **Stop Billing is graceful**: requests already sent finish and are written to the DB, claimed-but-unsent rows are released. Rows claimed by a crashed run stay claimed. Results that could not be written (DB down) are kept in `%APPDATA%\SubmitServ\billing_unwritten.jsonl` and replayed at the next Start.
 * 429 / 5xx / timeouts are retried with back-off (honouring `Retry-After`) and never recorded as failed.
 * **WinCash is unchanged** and still uses `SubmitWorker` and the existing `EReceipt_Logs_*` procs.
 
 ### Database script: `sql/billing_performance.sql`
-Idempotent, Billing only. Creates: column `ClaimedAt`; filtered indexes `IX_EReceipt_Logs_Billing_Pending`, `_Status`, `_Claimed`; table types `dbo.BillingSubmitResult`, `dbo.BillingLogIdList`; procs `EReceipt_Logs_ForSubmit_Billing_Slim` (claim), `EReceipt_Logs_Submitted_Billing_Bulk` (write-back), `EReceipt_Logs_Release_Billing`, `EReceipt_Logs_ReleaseStale_Billing`; and a **commented-out** one-off reset of the rows stranded by the old worker. The app works without the script (it falls back to the old Billing procs) but only reaches the new throughput once the script is applied.
+The app no longer calls any stored procedure; database access is Entity Framework LINQ (`Repository/ReceiptStore.cs`). Only the filtered indexes in `sql/billing_performance.sql` are still useful; its procedures and table types are not used.
 
-Run order: back up / test on a copy -> stop Billing everywhere -> run the script -> (optional) the commented one-off reset -> start the new build -> test with *One Batch* and a small batch size -> *Start Billing*. Details, throughput estimate and risks: `PERFORMANCE_REPORT.md`.
+Details, throughput estimate and risks of the earlier design: `PERFORMANCE_REPORT.md`.

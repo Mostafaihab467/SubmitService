@@ -1,5 +1,4 @@
 using Microsoft.Data.SqlClient;
-using System.Data;
 using System.Net.Http;
 using System.Threading.Tasks;
 using SubmitServ.ApiModels;
@@ -8,7 +7,6 @@ using SubmitServ.Helpers;
 using SubmitServ.Models;
 using System.Reflection;
 using System.Collections.Generic;
-using System.Data.Common;
 using System;
 using Newtonsoft.Json;
 using DEFC.Util.DataValidation;
@@ -16,9 +14,9 @@ using DEFC.Util.DataValidation;
 namespace SubmitServ.Repository
 {
     /// <summary>
-    /// Data access for one receipt source. The stored procedures and stats table/filter come from
+    /// Data access for one receipt source. The log table and row filter come from
     /// <see cref="ReceiptSourceConfig"/>, so the same class serves both the Billing and the
-    /// EReceipt_Logs workers.
+    /// EReceipt_Logs workers. All queries are Entity Framework LINQ (see <see cref="ReceiptStore{T}"/>).
     /// </summary>
     public class EreciptsRepository
     {
@@ -37,174 +35,109 @@ namespace SubmitServ.Repository
         }
 
 
-        public async Task<List<EReceiptLogsForSubmit>> GetEReceiptLogsAsync(int limit)
+        /// <summary>When set, only receipts of this job are claimed and counted (null = all jobs).</summary>
+        public long? JobId { get; set; }
+
+        /// <summary>Why the last fetch failed (null when it succeeded).</summary>
+        public Exception LastFetchError { get; private set; }
+
+        /// <summary>"server / database" of the current connection string (no credentials).</summary>
+        public static string TargetDescription()
         {
-
-            List<EReceiptLogsForSubmit> models = new List<EReceiptLogsForSubmit>();
-
-            using (SqlConnection connection = new SqlConnection(AppSettings.connectionStr))
+            try
             {
-                using (SqlCommand command = new SqlCommand(_source.ForSubmitProcedure, connection))
-                {
-                    try
-                    {
-                        command.CommandType = CommandType.StoredProcedure;
-                        // Add parameters if needed
-                        command.Parameters.AddWithValue("@CountOfRecoreds", limit);
+                var b = new SqlConnectionStringBuilder(AppSettings.connectionStr);
+                return $"{b.DataSource} / {b.InitialCatalog}";
+            }
+            catch (Exception) { return "invalid connection string"; }
+        }
 
-                        await connection.OpenAsync();
-                        using (SqlDataReader reader = await command.ExecuteReaderAsync())
-                        {
-                            while (await reader.ReadAsync())
-                            {
-                                EReceiptLogsForSubmit model = new EReceiptLogsForSubmit
-                                {
-                                    LogID = reader.GetInt64(reader.GetOrdinal("logID")),
-                                    LogTypeID = reader.GetInt32(reader.GetOrdinal("LogTypeID")),
-                                    EReceiptID = reader.GetInt64(reader.GetOrdinal("eReceiptID")),
-                                    EReceiptNumber = reader.IsDBNull(reader.GetOrdinal("eReceiptNumber")) ? null : reader.GetString(reader.GetOrdinal("eReceiptNumber")),
-                                    LogDatetime = reader.GetDateTime(reader.GetOrdinal("LogDatetime")),
-                                    IsSendTosubmit = reader.GetBoolean(reader.GetOrdinal("IsSendTosubmit")),
-                                    SubmitStatus = reader.GetByte(reader.GetOrdinal("SubmitStatus")),
-                                    ReuestPayload = reader.IsDBNull(reader.GetOrdinal("ReuestPayload")) ? null : reader.GetString(reader.GetOrdinal("ReuestPayload")),
-                                    ResponsePayload = reader.IsDBNull(reader.GetOrdinal("ResponsePayload")) ? null : reader.GetString(reader.GetOrdinal("ResponsePayload")),
-                                    UUID = reader.IsDBNull(reader.GetOrdinal("UUID")) ? null : reader.GetString(reader.GetOrdinal("UUID")),
-                                    QRCode = reader.IsDBNull(reader.GetOrdinal("QRCode")) ? null : reader.GetString(reader.GetOrdinal("QRCode")),
-                                    ETARequestPayload = reader.IsDBNull(reader.GetOrdinal("ETARequestPayload")) ? null : reader.GetString(reader.GetOrdinal("ETARequestPayload")),
-                                    ETAResponsePayload = reader.IsDBNull(reader.GetOrdinal("ETAResponsePayload")) ? null : reader.GetString(reader.GetOrdinal("ETAResponsePayload")),
-                                    ETAQRCode = reader.IsDBNull(reader.GetOrdinal("ETAQRCode")) ? null : reader.GetString(reader.GetOrdinal("ETAQRCode")),
-                                    ETAUUID = reader.IsDBNull(reader.GetOrdinal("ETAUUID")) ? null : reader.GetString(reader.GetOrdinal("ETAUUID")),
-                                    Error = reader.IsDBNull(reader.GetOrdinal("Error")) ? null : reader.GetString(reader.GetOrdinal("Error")),
-                                    EReceiptSource = reader.GetByte(reader.GetOrdinal("EReceiptSource")),
-                                    EReceiptStatus = reader.IsDBNull(reader.GetOrdinal("EReceiptStatus")) ? null : reader.GetString(reader.GetOrdinal("EReceiptStatus"))
-                                };
-                                models.Add(model);
-                            }
-                        }
-                        System.Console.WriteLine($"[{_source.Name}] GetEReceiptLogsAsync retrieved {models.Count} records.");
-                    }
-                    catch (Exception ex)
+        /// <summary>True when SQL Server could not write because a data file, log file or disk is full.</summary>
+        public static bool IsOutOfSpace(Exception ex)
+        {
+            for (; ex != null; ex = ex.InnerException)   // EF wraps the SqlException
+            {
+                if (ex is SqlException sql)
+                {
+                    foreach (SqlError e in sql.Errors)
                     {
-                        if (connection.State == ConnectionState.Open)
-                        {
-                            connection.Close();
-                        }
-                        System.Console.WriteLine($"[{_source.Name}] GetEReceiptLogsAsync SQL ERROR: " + ex.ToString());
-                        // Log exception or handle as needed
+                        // 1101/1105: filegroup full, 9002: transaction log full, 1121/5149: no disk space to grow
+                        if (e.Number == 1101 || e.Number == 1105 || e.Number == 9002 || e.Number == 1121 || e.Number == 5149)
+                            return true;
                     }
                 }
             }
-            return models;
+            return false;
         }
 
-        public async Task<bool> ETALogsAsync(long? LogID, long? EReceiptID, string ETAUUID, string ETAQRCode, string ETAResponsePayload, string Error)
+        public async Task<List<EReceiptLogsForSubmit>> GetEReceiptLogsAsync(int limit)
+        {
+            LastFetchError = null;
+            try
+            {
+                var models = await _source.Store.ClaimAsync(limit, JobId);
+                Console.WriteLine($"[{_source.Name}] GetEReceiptLogsAsync retrieved {models.Count} records.");
+                return models;
+            }
+            catch (Exception ex)
+            {
+                LastFetchError = ex;
+                Console.WriteLine($"[{_source.Name}] GetEReceiptLogsAsync SQL ERROR: " + ex);
+                return new List<EReceiptLogsForSubmit>();
+            }
+        }
+
+        public async Task<bool> ETALogsAsync(long? LogID, long? EReceiptID, string ETAUUID, string ETAQRCode, string ETAResponsePayload, string Error, Action<Exception> onFailure = null)
         {
             if (DataType.IsNullOrEmptyOrWhiteSpace(Error))
                 Error = "";
 
-            using (SqlConnection connection = new SqlConnection(AppSettings.connectionStr))
+            try
             {
-                using (SqlCommand command = new SqlCommand(_source.SubmittedProcedure, connection))
-                {
-                    try
-                    {
-                        command.CommandType = CommandType.StoredProcedure;
-                        // Add parameters if needed 
-                        command.Parameters.AddWithValue("@LogID", LogID);
-                        command.Parameters.AddWithValue("@EReceiptID", EReceiptID);
-                        command.Parameters.AddWithValue("@ETAUUID", ETAUUID);
-                        command.Parameters.AddWithValue("@ETAQRCode", ETAQRCode);
-                        command.Parameters.AddWithValue("@ETAResponsePayload", ETAResponsePayload);
-                        command.Parameters.AddWithValue("@Error", Error);
+                bool saved = await _source.Store.SaveResultAsync(LogID.Value, EReceiptID.Value, ETAUUID ?? "", ETAQRCode ?? "", ETAResponsePayload ?? "", Error);
 
-                        await connection.OpenAsync();
-                        int rows = await command.ExecuteNonQueryAsync();
-                        System.Console.WriteLine($"[{_source.Name}] ETALogsAsync executed. LogID={LogID}, EReceiptID={EReceiptID}, Error={Error}, UUID={ETAUUID}, RowsAffected={rows}");
-                        connection.Close();
-                        return true;
-                    }
-                    catch (Exception ex)
-                    {
-                        if (connection.State == ConnectionState.Open)
-                        {
-                            connection.Close();
-                        }
-                        System.Console.WriteLine($"[{_source.Name}] ETALogsAsync EXCEPTION: " + ex.ToString());
-                        return false;
-                    }
+                // Read the row back: it must be IsSendTosubmit = 1 with SubmitStatus 2 (accepted) or 3 (failed).
+                byte expected = Error.Length == 0 ? (byte)2 : (byte)3;
+                if (!saved || !await _source.Store.HasStatusAsync(LogID.Value, expected))
+                {
+                    onFailure?.Invoke(new InvalidOperationException($"LogID {LogID} was not saved with SubmitStatus = {expected}."));
+                    return false;
                 }
+                Console.WriteLine($"[{_source.Name}] ETALogsAsync saved. LogID={LogID}, EReceiptID={EReceiptID}, Error={Error}, UUID={ETAUUID}");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[{_source.Name}] ETALogsAsync EXCEPTION: " + ex);
+                onFailure?.Invoke(ex);
+                return false;
             }
         }
 
-        /// <summary>
-        /// Gets the total count of accepted receipts (SubmitStatus = 2 plus the source's stats filter)
-        /// </summary>
-        public async Task<int> GetAcceptedCountAsync()
-        {
-            using (SqlConnection connection = new SqlConnection(AppSettings.connectionStr))
-            {
-                using (SqlCommand command = new SqlCommand(_source.AcceptedCountSql, connection))
-                {
-                    try
-                    {
-                        await connection.OpenAsync();
-                        var result = await command.ExecuteScalarAsync();
-                        return Convert.ToInt32(result);
-                    }
-                    catch (Exception ex)
-                    {
-                        Console.WriteLine($"[{_source.Name}] Stats query error: {ex.Message}");
-                        return 0;
-                    }
-                }
-            }
-        }
+        /// <summary>Stores the rebuilt ETARequestPayload of one row. Throws when it cannot be written.</summary>
+        public Task SavePayloadAsync(long logId, string payload) => _source.Store.SavePayloadsAsync(new[] { (logId, payload) });
 
-        /// <summary>
-        /// Gets the count of ALL rows of the source (the panel "Total"). Returns -1 on error (caller keeps the old value).
-        /// </summary>
-        public async Task<int> GetTotalCountAsync()
-        {
-            using (SqlConnection connection = new SqlConnection(AppSettings.connectionStr))
-            {
-                using (SqlCommand command = new SqlCommand(_source.TotalCountSql, connection))
-                {
-                    try
-                    {
-                        await connection.OpenAsync();
-                        var result = await command.ExecuteScalarAsync();
-                        return Convert.ToInt32(result);
-                    }
-                    catch (Exception ex)
-                    {
-                        Console.WriteLine($"[{_source.Name}] Total count query error: {ex.Message}");
-                        return -1;
-                    }
-                }
-            }
-        }
+        public Task<int> ReleaseAsync(IReadOnlyCollection<long> logIds) => _source.Store.ReleaseAsync(logIds);
 
-        /// <summary>
-        /// Gets the total count of failed receipts (SubmitStatus NOT IN (1, 2) plus the source's stats filter)
-        /// </summary>
-        public async Task<int> GetFailedCountAsync()
+        /// <summary>Accepted receipts of the source (SubmitStatus = 2).</summary>
+        public Task<int> GetAcceptedCountAsync() => CountAsync(() => _source.Store.CountAcceptedAsync(JobId), 0);
+
+        /// <summary>ALL rows of the source (the panel "Total"). -1 on error (caller keeps the old value).</summary>
+        public Task<int> GetTotalCountAsync() => CountAsync(() => _source.Store.CountAllAsync(JobId), -1);
+
+        /// <summary>Failed receipts of the source (SubmitStatus not 1 or 2).</summary>
+        public Task<int> GetFailedCountAsync() => CountAsync(() => _source.Store.CountFailedAsync(JobId), 0);
+
+        private async Task<int> CountAsync(Func<Task<int>> query, int onError)
         {
-            using (SqlConnection connection = new SqlConnection(AppSettings.connectionStr))
+            try
             {
-                using (SqlCommand command = new SqlCommand(_source.FailedCountSql, connection))
-                {
-                    try
-                    {
-                        await connection.OpenAsync();
-                        var result = await command.ExecuteScalarAsync();
-                        return Convert.ToInt32(result);
-                    }
-                    catch (Exception ex)
-                    {
-                        Console.WriteLine($"[{_source.Name}] Stats query error: {ex.Message}");
-                        return 0;
-                    }
-                }
+                return await query();
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[{_source.Name}] Stats query error: {ex.Message}");
+                return onError;
             }
         }
         //public void UpdateReceipt(UpdateReceiptDTO model)

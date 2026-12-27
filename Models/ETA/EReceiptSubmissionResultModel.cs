@@ -6,6 +6,8 @@ namespace SubmitServ.Models.ETA
     {
         public bool IsSuccess { get; set; } = false;
         public string error { get; set; }
+        /// <summary>ETA did not process the receipt, so it must stay pending instead of being recorded as failed.</summary>
+        public bool NotSent { get; set; }
         public DateTime? TokenRequestDate { get; set; }
         public int expires_in { get; set; }
         public string Token { get; set; }

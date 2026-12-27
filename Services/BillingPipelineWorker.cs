@@ -21,16 +21,15 @@ namespace SubmitServ.Services
     ///    (single JSON parse, UUID regeneration only when needed), splits by size (&lt;= ~1.4 MB, &lt;= 500 receipts),
     ///    POSTs ONE request per batch with retry/backoff, and maps accepted/rejected documents back per receipt.
     ///    A request rejected as a whole is bisected so one bad receipt cannot fail its neighbours.
-    ///  * Writer: one bulk call (TVP) per flush (200 results / 250 ms). Falls back to the old per-row procedure when
-    ///    the new SQL has not been applied. If the DB is unreachable the results are spilled to a local file and replayed
+    ///  * Writer: one batched EF transaction per flush (200 results / 250 ms), row by row if that fails.
+    ///    If the DB is unreachable the results are spilled to a local file and replayed
     ///    at the next Start - an ETA response is never discarded.
     ///  * Stop = graceful drain: no new claims, requests already sent finish and their results are written, claimed rows
-    ///    that were never sent are released (IsSendTosubmit = 0). Crashes are covered by the stale-lease reset at Start.
+    ///    that were never sent are released (IsSendTosubmit = 0). Rows claimed by a crashed run stay claimed.
     /// All CPU/JSON/HTTP/DB work runs on thread-pool threads; the UI is updated at most every 500 ms.
     /// </summary>
     public sealed class BillingPipelineWorker
     {
-        private const int StaleLeaseMinutes = 30;
         private const int IdlePollMs = 1000;
         private const int FlushCount = 200;
         private const int FlushMs = 250;
@@ -59,6 +58,13 @@ namespace SubmitServ.Services
         private readonly object _statsLock = new object();
 
         public string Name { get; }
+        /// <summary>Job filter (null = all jobs). Set it only while the worker is idle.</summary>
+        public long? JobId
+        {
+            get => _repo.JobId;
+            set => _repo.JobId = value;
+        }
+        private string JobText => JobId.HasValue ? $"JobID {JobId}" : "all jobs";
         public bool IsRunning { get; private set; }
         public bool IsBatchActive => Volatile.Read(ref _activeRuns) > 0;
         public WorkerLog LogTarget { get; set; }
@@ -180,7 +186,6 @@ namespace SubmitServ.Services
             {
                 var cts = new CancellationTokenSource();
                 _stopCts = cts;
-                _repo.ResetProbes();
                 ResetSession();
 
                 // DB baseline in the background: Start never waits for the COUNT query.
@@ -196,7 +201,7 @@ namespace SubmitServ.Services
                 return;
             }
 
-            LogEvent($"{Name} worker STARTED ({detail}). rows per proc call (limit)={Math.Min(ParseLimit(), 30000)}, receipts per ETA request={AppSettings.BillingBatchSize}, concurrency={AppSettings.BillingConcurrency}.");
+            LogEvent($"{Name} worker STARTED ({detail}), {JobText}. rows per proc call (limit)={Math.Min(ParseLimit(), 30000)}, receipts per ETA request={AppSettings.BillingBatchSize}, concurrency={AppSettings.BillingConcurrency}.");
             try { StateChanged?.Invoke(this, true, reason, detail); } catch { }
         }
 
@@ -228,12 +233,11 @@ namespace SubmitServ.Services
             }
             var cts = new CancellationTokenSource();
             _stopCts = cts;
-            _repo.ResetProbes();
             ResetSession();
             _ = Task.Run(RefreshDbCountsAsync);
 
             int limit = ParseLimit();
-            Log($"One Batch Started: {DateTimeOffset.Now} (up to {limit} rows)", replace: true);
+            Log($"One Batch Started: {DateTimeOffset.Now} (up to {limit} rows, {JobText})", replace: true);
             var run = Task.Run(() => RunAsync(oneShot: true, oneShotCount: limit, cts: cts));
             DrainTask = run;
             await run.ConfigureAwait(true);
@@ -323,17 +327,9 @@ namespace SubmitServ.Services
             try { cts.Cancel(); } catch { }   // make the other pipeline stages end after a fatal error
         }
 
-        /// <summary>At the start of every run: release rows left claimed by a crash, replay results that could not be written.</summary>
+        /// <summary>At the start of every run: replay results that could not be written.</summary>
         private async Task RecoverAsync()
         {
-            try
-            {
-                int released = await _repo.ReleaseStaleAsync(StaleLeaseMinutes).ConfigureAwait(false);
-                if (released > 0) LogEvent($"Released {released} stale claimed row(s) (claimed more than {StaleLeaseMinutes} min ago, never completed).");
-                else if (released < 0) LogEvent("Stale-claim reset proc not installed (apply sql/billing_performance.sql) - crash recovery is manual.");
-            }
-            catch (Exception ex) { LogEvent("Stale-claim reset failed: " + ex.Message); }
-
             var spilled = BillingBatchRepository.TakeSpilled();
             if (spilled.Count > 0)
             {
@@ -463,6 +459,10 @@ namespace SubmitServ.Services
                 if (p.PrepareError != null) immediate.Add(BillingReceiptPreparer.FailedResult(row, p.PrepareError));
                 else prepared.Add(p);
             }
+            // A new date/UUID is stored before sending. If this fails, the catch in SubmitLoopAsync releases the rows.
+            var rebuilt = prepared.Where(p => p.NewPayload != null).Select(p => (p.Row.LogID, p.NewPayload)).ToList();
+            if (rebuilt.Count > 0) await _repo.SavePayloadsAsync(rebuilt).ConfigureAwait(false);
+
             if (immediate.Count > 0)
             {
                 CountResults(immediate);
@@ -580,8 +580,7 @@ namespace SubmitServ.Services
             try
             {
                 int n = await _repo.ReleaseAsync(ids).ConfigureAwait(false);
-                if (n < 0) LogEvent($"{ids.Count} receipt(s) stay claimed (EReceipt_Logs_Release_Billing is not installed; they will be reset by the stale-claim reset or manually).");
-                else LogEvent($"Released {n} receipt(s) back to pending.");
+                LogEvent($"Released {n} receipt(s) back to pending.");
             }
             catch (Exception ex) { LogEvent("Release failed: " + ex.Message); }
         }
@@ -651,8 +650,7 @@ namespace SubmitServ.Services
             if (ids.Count == 0) return;
 
             int n = await _repo.ReleaseAsync(ids).ConfigureAwait(false);
-            if (n < 0) LogEvent($"{ids.Count} claimed row(s) were not processed and stay claimed (EReceipt_Logs_Release_Billing not installed; apply sql/billing_performance.sql).");
-            else LogEvent($"Drain complete: released {n} unsent claimed row(s).");
+            LogEvent($"Drain complete: released {n} unsent claimed row(s).");
         }
 
         // ---- UI progress (throttled)
@@ -669,7 +667,6 @@ namespace SubmitServ.Services
                 var s = GetSnapshot();
                 Log($"{Name} pipeline | claimed {Volatile.Read(ref _claimedTotal)} | queued {Volatile.Read(ref _queued)} | requests in flight {Volatile.Read(ref _inFlight)} | " +
                     $"OK {s.Accepted - _dbAccepted} / rejected {s.Rejected} / failed {s.Failed - _dbFailed} | {s.Rate:F1} receipts/s" +
-                    (_repo.UsingBulkWrite ? "" : " | (legacy per-row write: apply sql/billing_performance.sql)") +
                     (Volatile.Read(ref _penaltyUntilTicks) > DateTime.UtcNow.Ticks ? " | ETA unavailable - paused" : ""), replace: true);
             }
         }

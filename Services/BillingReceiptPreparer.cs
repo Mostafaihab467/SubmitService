@@ -26,9 +26,10 @@ namespace SubmitServ.Services
         public string SoloBody;
         public string Uuid;
         public string ReceiptNumber;
-        public string DateIssued;
-        public string TotalText;
-        public string Rin;
+        /// <summary>The receipt as it is sent.</summary>
+        public JObject Receipt;
+        /// <summary>Whole payload with the new date/UUID; null when nothing changed.</summary>
+        public string NewPayload;
         /// <summary>Set when the row cannot be submitted (invalid JSON ...). It is written back as failed.</summary>
         public string PrepareError;
         public int ByteCount;
@@ -52,12 +53,6 @@ namespace SubmitServ.Services
     /// </summary>
     public static class BillingReceiptPreparer
     {
-        // Same rule as ETAApiRepository: regenerate when the issue date is older than 23 hours or the UUID is empty.
-        private const double MaxTotalHoursSubmission = 23;
-        // How many toolkit UUID generations may run at the same time.
-        private const int UuidParallelism = 1;
-
-        private static readonly SemaphoreSlim UuidGate = new SemaphoreSlim(UuidParallelism, UuidParallelism);
         private static IEReceiptToolsService _toolsService;
         private static readonly object ResolveLock = new object();
         // After this many UUID-generation failures in a row the toolkit is considered broken (internal error, rows are released).
@@ -84,19 +79,6 @@ namespace SubmitServ.Services
             }
         }
 
-        private static JObject ParseObject(string json)
-        {
-            // Decimal + no date conversion keep numbers/dates exactly as they are in the stored payload.
-            using (var reader = new JsonTextReader(new StringReader(json))
-            {
-                FloatParseHandling = FloatParseHandling.Decimal,
-                DateParseHandling = DateParseHandling.None
-            })
-            {
-                return JObject.Load(reader);
-            }
-        }
-
         public static async Task<PreparedReceipt> PrepareAsync(BillingClaimedRow row)
         {
             var p = new PreparedReceipt { Row = row, ReceiptNumber = row.EReceiptNumber };
@@ -108,7 +90,7 @@ namespace SubmitServ.Services
                     return p;
                 }
 
-                var root = ParseObject(row.ETARequestPayload);
+                var root = ReceiptRebuilder.Parse(row.ETARequestPayload);
                 var receipts = root["receipts"] as JArray;
                 if (receipts == null || receipts.Count == 0)
                 {
@@ -116,87 +98,42 @@ namespace SubmitServ.Services
                     return p;
                 }
 
+                var rc = (JObject)receipts[0];
                 if (receipts.Count != 1)
                 {
                     // Not expected (one log row = one receipt). Send it alone, unchanged, like the old path did.
                     p.Solo = true;
                     p.SoloBody = row.ETARequestPayload;
                     p.ByteCount = Encoding.UTF8.GetByteCount(row.ETARequestPayload);
-                    FillQrFields(p, (JObject)receipts[0]);
+                    FillQrFields(p, rc);
                     return p;
                 }
 
-                var rc = (JObject)receipts[0];
-                var header = rc["header"] as JObject;
-                string uuid = (string)header?["uuid"];
-                string issued = (string)header?["dateTimeIssued"];
-
-                bool regenerate = false;
-                if (!string.IsNullOrEmpty(issued) && DateTime.TryParse(issued, out var issuedDate))
+                if (ReceiptRebuilder.NeedsNewUuid(rc))
                 {
-                    regenerate = (DateTime.Now - issuedDate).TotalHours > MaxTotalHoursSubmission || string.IsNullOrEmpty(uuid);
-                }
-
-                var tools = regenerate ? ResolveTools() : null;
-                if (regenerate && tools == null)
-                {
+                    var tools = ResolveTools();
                     // Sending a stale receipt unchanged would only get it rejected by ETA - and a rejection is final.
-                    throw new BillingInternalException("UUID regeneration is needed but the ETA toolkit service (IEReceiptToolsService) is not available.");
-                }
-                if (tools != null)
-                {
-                    // 1) typed model (same normalisation the old regeneration path applied), uuid cleared, new date
-                    var typed = rc.ToObject<EReceiptModel>();
-                    typed.header.uuid = "";
-                    typed.header.dateTimeIssued = DateTime.Now.AddHours(-4).ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture);
-
-                    // 2) hash through the toolkit (serialized - see class comment)
-                    string newUuid = null;
-                    string uuidProblem = null;
+                    if (tools == null)
+                        throw new BillingInternalException("UUID regeneration is needed but the ETA toolkit service (IEReceiptToolsService) is not available.");
                     try
                     {
-                        string hashJson = JsonConvert.SerializeObject(typed);
-                        await UuidGate.WaitAsync().ConfigureAwait(false);
-                        try
-                        {
-                            var res = await tools.GenerateUuidFromJson(hashJson).ConfigureAwait(false);
-                            if (res != null && !string.IsNullOrEmpty(res.Uuid)) newUuid = res.Uuid;
-                            else uuidProblem = "the toolkit returned no UUID";
-                        }
-                        finally { UuidGate.Release(); }
+                        await ReceiptRebuilder.RebuildAsync(rc, tools).ConfigureAwait(false);
+                        Interlocked.Exchange(ref _uuidFailStreak, 0);
                     }
                     catch (Exception ex)
                     {
-                        uuidProblem = ex.Message;
                         Console.WriteLine($"[Billing] UUID generation error for {row.EReceiptNumber}: {ex.Message}");
-                    }
-
-                    if (newUuid == null)
-                    {
-                        // Old behaviour sent the receipt with an empty UUID (ETA rejects it). Now: a clear per-receipt failure,
-                        // unless it keeps happening - then the toolkit is broken and nothing is marked failed.
+                        // A clear per-receipt failure, unless it keeps happening - then the toolkit is broken and nothing is marked failed.
                         if (Interlocked.Increment(ref _uuidFailStreak) >= UuidFailureCircuitBreaker)
-                            throw new BillingInternalException($"UUID generation failed {UuidFailureCircuitBreaker} times in a row ({uuidProblem}).");
-                        p.PrepareError = "UUID generation failed: " + uuidProblem;
+                            throw new BillingInternalException($"UUID generation failed {UuidFailureCircuitBreaker} times in a row ({ex.Message}).");
+                        p.PrepareError = "UUID generation failed: " + ex.Message;
                         return p;
                     }
-                    Interlocked.Exchange(ref _uuidFailStreak, 0);
-                    typed.header.uuid = newUuid;
-
-                    p.ReceiptJson = JsonConvert.SerializeObject(typed);
-                    p.Uuid = typed.header.uuid;
-                    p.ReceiptNumber = typed.header.receiptNumber ?? p.ReceiptNumber;
-                    p.DateIssued = typed.header.dateTimeIssued;
-                    var first = typed.itemData?.FirstOrDefault();
-                    p.TotalText = first?.total?.ToString() ?? "";
-                    p.Rin = typed.seller?.rin;
-                }
-                else
-                {
-                    p.ReceiptJson = rc.ToString(Formatting.None);
-                    FillQrFields(p, rc);
+                    p.NewPayload = root.ToString(Formatting.None);
                 }
 
+                p.ReceiptJson = rc.ToString(Formatting.None);
+                FillQrFields(p, rc);
                 p.ByteCount = Encoding.UTF8.GetByteCount(p.ReceiptJson);
                 return p;
             }
@@ -216,19 +153,11 @@ namespace SubmitServ.Services
             var header = rc?["header"] as JObject;
             p.Uuid = (string)header?["uuid"];
             p.ReceiptNumber = (string)header?["receiptNumber"] ?? p.ReceiptNumber;
-            p.DateIssued = (string)header?["dateTimeIssued"];
-            var total = rc?.SelectToken("itemData[0].total");
-            p.TotalText = total == null || total.Type == JTokenType.Null ? "" : total.ToObject<decimal?>()?.ToString() ?? "";
-            p.Rin = (string)rc?.SelectToken("seller.rin");
+            p.Receipt = rc;
         }
 
-        /// <summary>QR text exactly as the old worker built it (but from the receipt that was really submitted).</summary>
-        public static string BuildQr(PreparedReceipt p, string uuid)
-        {
-            var date = p.DateIssued ?? "";
-            if (!date.EndsWith("Z")) date += "Z";
-            return $"{AppSettings.qrURL}{uuid}/share/{date}#Total:{p.TotalText},IssuerRIN:{p.Rin}";
-        }
+        /// <summary>QR text of the receipt that was really submitted.</summary>
+        public static string BuildQr(PreparedReceipt p, string uuid) => ReceiptRebuilder.BuildQr(p.Receipt, uuid);
 
         /// <summary>Builds {"receipts":[...]} from already serialized receipts (no re-serialization).</summary>
         public static string BuildBody(IList<PreparedReceipt> items)
