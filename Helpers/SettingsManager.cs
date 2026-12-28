@@ -83,6 +83,10 @@ namespace SubmitServ.Helpers
 
                         new XElement("BillingBatchSize", AppSettings.BillingBatchSize.ToString(CultureInfo.InvariantCulture)),
                         new XElement("BillingConcurrency", AppSettings.BillingConcurrency.ToString(CultureInfo.InvariantCulture)),
+                        new XElement("BillingMaxPerSecond", AppSettings.BillingMaxPerSecond.ToString(CultureInfo.InvariantCulture)),
+                        new XElement("WinCashBatchSize", AppSettings.WinCashBatchSize.ToString(CultureInfo.InvariantCulture)),
+                        new XElement("WinCashConcurrency", AppSettings.WinCashConcurrency.ToString(CultureInfo.InvariantCulture)),
+                        new XElement("WinCashMaxPerSecond", AppSettings.WinCashMaxPerSecond.ToString(CultureInfo.InvariantCulture)),
                         new XElement("BillingClaimChunk", AppSettings.BillingClaimChunk.ToString(CultureInfo.InvariantCulture))
                     )
                 );
@@ -123,6 +127,10 @@ namespace SubmitServ.Helpers
 
             AppSettings.BillingBatchSize = ParseClamped(GetXmlValue(root, "BillingBatchSize", "100"), 100, 1, 500);
             AppSettings.BillingConcurrency = ParseClamped(GetXmlValue(root, "BillingConcurrency", "8"), 8, 1, 64);
+            AppSettings.BillingMaxPerSecond = ParseClamped(GetXmlValue(root, "BillingMaxPerSecond", "25"), 25, 1, 1000);
+            AppSettings.WinCashBatchSize = ParseClamped(GetXmlValue(root, "WinCashBatchSize", "100"), 100, 1, 500);
+            AppSettings.WinCashConcurrency = ParseClamped(GetXmlValue(root, "WinCashConcurrency", "8"), 8, 1, 64);
+            AppSettings.WinCashMaxPerSecond = ParseClamped(GetXmlValue(root, "WinCashMaxPerSecond", "25"), 25, 1, 1000);
             AppSettings.BillingClaimChunk = ParseClamped(GetXmlValue(root, "BillingClaimChunk", "500"), 500, 10, 5000);
         }
 
@@ -160,6 +168,10 @@ namespace SubmitServ.Helpers
             AppSettings.BillingBatchSize = 100;
             AppSettings.BillingConcurrency = 8;
             AppSettings.BillingClaimChunk = 500;
+            AppSettings.BillingMaxPerSecond = 25;
+            AppSettings.WinCashBatchSize = 100;
+            AppSettings.WinCashConcurrency = 8;
+            AppSettings.WinCashMaxPerSecond = 25;
         }
     }
 }

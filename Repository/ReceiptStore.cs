@@ -1,3 +1,4 @@
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using SubmitServ.Models;
 using System;
@@ -21,17 +22,20 @@ namespace SubmitServ.Repository
         Task<int> CountAcceptedAsync(long? jobId);
         Task<int> CountFailedAsync(long? jobId);
         Task<int> CountAllAsync(long? jobId);
+        Task<string> DescribePendingAsync(long? jobId);
     }
 
     public sealed class ReceiptStore<T> : IReceiptStore where T : ReceiptLog, new()
     {
-        private const int ClaimAttempts = 5;
-
         private readonly Expression<Func<T, bool>> _sourceFilter;
+        private readonly string _sourceSql;
 
-        public ReceiptStore(Expression<Func<T, bool>> sourceFilter)
+        /// <param name="sourceFilter">Which rows of the table belong to the source.</param>
+        /// <param name="sourceSql">The same condition as SQL, for the claim statement.</param>
+        public ReceiptStore(Expression<Func<T, bool>> sourceFilter, string sourceSql)
         {
             _sourceFilter = sourceFilter;
+            _sourceSql = sourceSql;
         }
 
         private IQueryable<T> Source(ReceiptDbContext db, long? jobId)
@@ -40,41 +44,65 @@ namespace SubmitServ.Repository
             return jobId.HasValue ? query.Where(r => r.JobID == jobId.Value) : query;
         }
 
+        /// <summary>
+        /// Same behaviour as the ForSubmit procedures: ONE statement selects the oldest pending rows, marks them
+        /// IsSendTosubmit = 1 and returns them. READPAST skips rows somebody else holds a lock on (instead of waiting for
+        /// them) and UPDLOCK keeps two callers from getting the same row. This is the only hand-written SQL: LINQ cannot
+        /// express table hints.
+        /// </summary>
         public async Task<List<EReceiptLogsForSubmit>> ClaimAsync(int limit, long? jobId, CancellationToken ct = default)
         {
             using var db = new ReceiptDbContext();
-            for (int attempt = 0; attempt < ClaimAttempts; attempt++)
+            var table = db.Model.FindEntityType(typeof(T)).GetTableName();
+            var sql = $@"
+WITH pending AS
+(
+    SELECT TOP (@limit) LogID, EReceiptID, EReceiptNumber, ETARequestPayload, IsSendTosubmit
+    FROM {table} WITH (ROWLOCK, UPDLOCK, READPAST)
+    WHERE IsSendTosubmit = 0 AND SubmitStatus = 1 AND EReceiptID > 0 AND ETARequestPayload IS NOT NULL
+      AND {_sourceSql}{(jobId.HasValue ? " AND JobID = @jobId" : "")}
+    ORDER BY LogID
+)
+UPDATE pending SET IsSendTosubmit = 1
+OUTPUT inserted.LogID, inserted.EReceiptID, CAST(inserted.EReceiptNumber AS nvarchar(max)) AS EReceiptNumber, inserted.ETARequestPayload;";
+
+            var parameters = new List<object> { new SqlParameter("@limit", limit) };
+            if (jobId.HasValue) parameters.Add(new SqlParameter("@jobId", jobId.Value));
+
+            // Cancelled or failed before the commit = nothing stays claimed.
+            using var tx = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+            var rows = await db.Database.SqlQueryRaw<ClaimRow>(sql, parameters.ToArray()).ToListAsync(ct).ConfigureAwait(false);
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+
+            // OUTPUT has no guaranteed order.
+            return rows.OrderBy(r => r.LogID).Select(r => new EReceiptLogsForSubmit
             {
-                using var tx = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+                LogID = r.LogID,
+                EReceiptID = r.EReceiptID,
+                EReceiptNumber = r.EReceiptNumber,
+                ETARequestPayload = r.ETARequestPayload
+            }).ToList();
+        }
 
-                var rows = await Source(db, jobId)
-                    .Where(r => !r.IsSendTosubmit && r.SubmitStatus == 1 && r.EReceiptID > 0 && r.ETARequestPayload != null)
-                    .OrderBy(r => r.LogID)
-                    .Take(limit)
-                    .Select(r => new EReceiptLogsForSubmit
-                    {
-                        LogID = r.LogID,
-                        EReceiptID = r.EReceiptID,
-                        EReceiptNumber = r.EReceiptNumber,
-                        ETARequestPayload = r.ETARequestPayload
-                    })
-                    .ToListAsync(ct).ConfigureAwait(false);
-                if (rows.Count == 0) return rows;
+        private sealed class ClaimRow
+        {
+            public long LogID { get; set; }
+            public long EReceiptID { get; set; }
+            public string EReceiptNumber { get; set; }
+            public string ETARequestPayload { get; set; }
+        }
 
-                var ids = rows.Select(r => r.LogID.Value).ToList();
-                int claimed = await db.Set<T>()
-                    .Where(r => ids.Contains(r.LogID) && !r.IsSendTosubmit && r.SubmitStatus == 1)
-                    .ExecuteUpdateAsync(s => s.SetProperty(r => r.IsSendTosubmit, true), ct).ConfigureAwait(false);
-
-                // All or nothing: a smaller number means another caller took some of these rows first.
-                if (claimed == ids.Count)
-                {
-                    await tx.CommitAsync(ct).ConfigureAwait(false);
-                    return rows;
-                }
-                await tx.RollbackAsync(ct).ConfigureAwait(false);
-            }
-            return new List<EReceiptLogsForSubmit>();
+        /// <summary>Why a claim can return nothing: row counts behind each condition of the claim.</summary>
+        public async Task<string> DescribePendingAsync(long? jobId)
+        {
+            using var db = new ReceiptDbContext();
+            var waiting = Source(db, jobId).Where(r => r.SubmitStatus == 1);
+            int claimed = await waiting.CountAsync(r => r.IsSendTosubmit).ConfigureAwait(false);
+            int notSendable = await waiting.CountAsync(r => !r.IsSendTosubmit && (r.EReceiptID <= 0 || r.ETARequestPayload == null)).ConfigureAwait(false);
+            int ready = await waiting.CountAsync(r => !r.IsSendTosubmit && r.EReceiptID > 0 && r.ETARequestPayload != null).ConfigureAwait(false);
+            int all = await Source(db, jobId).CountAsync().ConfigureAwait(false);
+            return $"{all} row(s) in the source; waiting for a result (SubmitStatus 1): {ready} ready to send, " +
+                   $"{claimed} already claimed (IsSendTosubmit = 1), {notSendable} without payload or EReceiptID";
         }
 
         /// <summary>Writes one result to the log row and EReceipt_Basic. False when the log row does not exist.</summary>

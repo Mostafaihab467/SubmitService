@@ -10,13 +10,31 @@ using System.Threading.Tasks;
 
 namespace SubmitServ.Services
 {
+    public enum WorkerChangeReason
+    {
+        Manual,
+        Scheduled,
+        Shutdown
+    }
+
+    /// <summary>Immutable copy of a worker's counters (what the stats panel shows).</summary>
+    public sealed class StatsSnapshot
+    {
+        public int Total { get; set; }
+        public int Accepted { get; set; }
+        public int Rejected { get; set; }
+        public int Failed { get; set; }
+        public double Rate { get; set; }
+    }
+
     /// <summary>
-    /// Billing worker as a continuous pipeline (the WinCash worker is still the unchanged <see cref="SubmitWorker"/>):
+    /// Submit worker of one receipt source (Billing or WinCash) as a continuous pipeline:
     ///
     ///   claim (small chunks) --> [queue] --> N submitters --> [results] --> bulk writer
     ///
-    ///  * Claim: pulls the "limit" number of rows (main window) per stored-procedure call, only when the queue is running low, and idles only when
-    ///    there is no pending work (no fixed 2 s gap, no per-batch barrier).
+    ///  * Claim: only a few seconds of work at a time (never more than the "limit" of the main window), only when the
+    ///    queue is running low, and idles only when there is no pending work.
+    ///  * Rate: every POST waits for its turn under the worker's maximum receipts per second.
     ///  * Submitters (<c>BillingConcurrency</c>): each takes up to <c>BillingBatchSize</c> rows, prepares them
     ///    (single JSON parse, UUID regeneration only when needed), splits by size (&lt;= ~1.4 MB, &lt;= 500 receipts),
     ///    POSTs ONE request per batch with retry/backoff, and maps accepted/rejected documents back per receipt.
@@ -36,7 +54,10 @@ namespace SubmitServ.Services
         private const int MaxBodyBytes = 1_400_000;   // ETA limit is 1.5 MB per submission
         private const int MaxReceiptsPerRequest = 500; // ETA limit
 
-        private readonly BillingBatchRepository _repo = new BillingBatchRepository();
+        private readonly BillingBatchRepository _repo;
+        private readonly bool _isBilling;
+        private readonly RateLimiter _rate;
+        private bool _dbAlertRaised;
 
         // run state
         private CancellationTokenSource _stopCts = new CancellationTokenSource();
@@ -44,6 +65,7 @@ namespace SubmitServ.Services
         private readonly ConcurrentDictionary<long, BillingClaimedRow> _unsent = new ConcurrentDictionary<long, BillingClaimedRow>();
         private int _queued;
         private int _inFlight;
+        private long _lastAnswerTicks;        // last time ETA answered (or the first request of a wait was sent)
         private int _claimedTotal;
         private long _penaltyUntilTicks;       // after an exhausted retry loop: stop claiming for a while
         private int _unwritten;
@@ -74,9 +96,51 @@ namespace SubmitServ.Services
         public event Action<BillingPipelineWorker, StatsSnapshot> StatsChanged;
         public event Action<BillingPipelineWorker, bool, WorkerChangeReason, string> StateChanged;
 
-        public BillingPipelineWorker(string name)
+        public BillingPipelineWorker(string name, ReceiptSourceConfig source)
         {
             Name = name;
+            _isBilling = source == ReceiptSourceConfig.Billing;
+            _repo = new BillingBatchRepository(source);
+            _rate = new RateLimiter(() => MaxPerSecond);
+        }
+
+        private int MaxPerSecond => _isBilling ? AppSettings.BillingMaxPerSecond : AppSettings.WinCashMaxPerSecond;
+        private int Concurrency => Math.Max(1, Math.Min(64, _isBilling ? AppSettings.BillingConcurrency : AppSettings.WinCashConcurrency));
+        /// <summary>Receipts per request; never more than one second's worth, so the cap holds in every second.</summary>
+        private int BatchSize => Math.Max(1, Math.Min(Math.Min(MaxReceiptsPerRequest, MaxPerSecond),
+            _isBilling ? AppSettings.BillingBatchSize : AppSettings.WinCashBatchSize));
+
+        /// <summary>When true a mail is sent whenever this worker starts or stops.</summary>
+        public bool SendEmailAlerts { get; set; }
+        /// <summary>The most recent alert e-mail send (so the app can wait briefly for it on shutdown).</summary>
+        public Task PendingAlert { get; private set; } = Task.CompletedTask;
+        /// <summary>Raised once per run when results cannot be written (title, message, disk full).</summary>
+        public event Action<string, string, bool> DbWriteFailed;
+
+        private void OnStateChanged(bool started, WorkerChangeReason reason, string detail)
+        {
+            try { StateChanged?.Invoke(this, started, reason, detail); }
+            catch (Exception ex) { Console.WriteLine($"[{Name}] StateChanged handler error: {ex.Message}"); }
+
+            if (SendEmailAlerts)
+            {
+                var snap = GetSnapshot();
+                // Fire-and-forget; SendWorkerAlertAsync never throws (failures go to the UI log).
+                PendingAlert = EmailAlertService.SendWorkerAlertAsync(Name, started, detail, snap.Accepted, snap.Failed, snap.Total, msg => LogEvent(msg));
+            }
+        }
+
+        private void RaiseDbAlert(Exception ex, string detail)
+        {
+            if (_dbAlertRaised) return;
+            _dbAlertRaised = true;
+
+            bool full = EreciptsRepository.IsOutOfSpace(ex);
+            string title = full ? "Database is FULL - cannot write" : "Cannot write to the database";
+            string message = (full ? "SQL Server has no free space (data file, log file or disk is full)." : "Results could not be saved.")
+                             + $"\n\nDatabase: {EreciptsRepository.TargetDescription()}\n{detail}\n\n{ex?.GetBaseException().Message}"
+                             + (full ? $"\n\n{Name} is being stopped. Free space, then start it again." : "");
+            DbWriteFailed?.Invoke(title, message, full);
         }
 
         // ------------------------------------------------------------------ logging / stats
@@ -139,7 +203,7 @@ namespace SubmitServ.Services
                 else if (!_statsErrorLogged)
                 {
                     _statsErrorLogged = true;
-                    LogEvent("Could not read the Billing statistics from the DB (keeping previous values).");
+                    LogEvent($"Could not read the {Name} statistics from the DB (keeping previous values).");
                 }
             }
             finally { Interlocked.Exchange(ref _statsRefreshing, 0); }
@@ -201,8 +265,8 @@ namespace SubmitServ.Services
                 return;
             }
 
-            LogEvent($"{Name} worker STARTED ({detail}), {JobText}. rows per proc call (limit)={Math.Min(ParseLimit(), 30000)}, receipts per ETA request={AppSettings.BillingBatchSize}, concurrency={AppSettings.BillingConcurrency}.");
-            try { StateChanged?.Invoke(this, true, reason, detail); } catch { }
+            LogEvent($"{Name} worker STARTED ({detail}), {JobText}. limit={ParseLimit()}, receipts per ETA request={BatchSize}, concurrency={Concurrency}, max {MaxPerSecond} receipts/s.");
+            OnStateChanged(true, reason, detail);
         }
 
         /// <summary>Graceful stop: no new claims; in-flight requests finish and are written; unsent rows are released.</summary>
@@ -212,7 +276,7 @@ namespace SubmitServ.Services
             IsRunning = false;
             try { _stopCts.Cancel(); } catch { }
             LogEvent($"{Name} worker STOPPED ({detail}) - draining in-flight requests (results will be written), releasing unsent rows...");
-            try { StateChanged?.Invoke(this, false, reason, detail); } catch { }
+            OnStateChanged(false, reason, detail);
         }
 
         /// <summary>Cancels a One Batch run (same graceful drain).</summary>
@@ -243,7 +307,7 @@ namespace SubmitServ.Services
             await run.ConfigureAwait(true);
         }
 
-        /// <summary>The Billing "limit" setting as an int (the old Int16 conversion overflowed above 32,767).</summary>
+        /// <summary>The "limit" setting as an int (the old Int16 conversion overflowed above 32,767).</summary>
         private static int ParseLimit()
         {
             return Helpers.SettingsManager.ParseClamped(AppSettings.StatusLimit, 10, 1, 100000);
@@ -261,11 +325,13 @@ namespace SubmitServ.Services
             Interlocked.Exchange(ref _inFlight, 0);
             _unsent.Clear();
 
-            int concurrency = Math.Max(1, Math.Min(64, AppSettings.BillingConcurrency));
-            int batchSize = Math.Max(1, Math.Min(MaxReceiptsPerRequest, AppSettings.BillingBatchSize));
-            // The "limit" field of the main window = how many rows ONE call of the claim stored procedure fetches
-            // (@CountOfRecoreds). It used to be ignored by the continuous Billing run (a separate claim-chunk setting was used).
-            int chunk = Math.Min(ParseLimit(), 30000);   // 30000: the legacy proc keeps its rows in a SMALLINT-indexed table variable
+            int concurrency = Concurrency;
+            int batchSize = BatchSize;
+            _dbAlertRaised = false;
+            // Claim only what can be sent within a few seconds, never more than the "limit" per claim: rows that
+            // are claimed early only sit there (and are stranded if the app is killed).
+            int chunk = Math.Min(Math.Min(ParseLimit(), 30000), Math.Max(batchSize, MaxPerSecond * 4));
+            int lowWater = Math.Max(batchSize, MaxPerSecond * 2);
 
             var queue = Channel.CreateUnbounded<BillingClaimedRow>(new UnboundedChannelOptions { SingleWriter = true });
             var results = Channel.CreateUnbounded<List<BillingResult>>(new UnboundedChannelOptions { SingleReader = true });
@@ -278,7 +344,7 @@ namespace SubmitServ.Services
                 {
                     await RecoverAsync().ConfigureAwait(false);
 
-                    var fetcher = FetchLoopAsync(queue.Writer, oneShot, oneShotCount, chunk, concurrency * batchSize, stop);
+                    var fetcher = FetchLoopAsync(queue.Writer, oneShot, oneShotCount, chunk, lowWater, stop);
                     var writer = WriteLoopAsync(results.Reader);
                     var submitters = Enumerable.Range(0, concurrency)
                         .Select(_ => SubmitLoopAsync(queue.Reader, results.Writer, batchSize, stop))
@@ -317,7 +383,7 @@ namespace SubmitServ.Services
                 IsRunning = false;
                 Dispatcher.UIThread.Post(() =>
                 {
-                    try { StateChanged?.Invoke(this, false, WorkerChangeReason.Manual, "pipeline error - see the log, then Start again"); } catch { }
+                    OnStateChanged(false, WorkerChangeReason.Manual, "pipeline error - see the log, then Start again");
                 });
             }
         }
@@ -330,12 +396,12 @@ namespace SubmitServ.Services
         /// <summary>At the start of every run: replay results that could not be written.</summary>
         private async Task RecoverAsync()
         {
-            var spilled = BillingBatchRepository.TakeSpilled();
+            var spilled = _repo.TakeSpilled();
             if (spilled.Count > 0)
             {
                 LogEvent($"Replaying {spilled.Count} result(s) saved locally from an earlier DB failure...");
                 var failed = await WriteWithRetryAsync(spilled).ConfigureAwait(false);
-                if (failed.Count > 0) { BillingBatchRepository.Spill(failed); LogEvent($"{failed.Count} result(s) still could not be written; kept in {BillingBatchRepository.SpillFilePath}."); }
+                if (failed.Count > 0) { _repo.Spill(failed); LogEvent($"{failed.Count} result(s) still could not be written; kept in {_repo.SpillFilePath}."); }
             }
         }
 
@@ -343,6 +409,8 @@ namespace SubmitServ.Services
 
         private async Task FetchLoopAsync(ChannelWriter<BillingClaimedRow> writer, bool oneShot, int oneShotCount, int chunk, int lowWater, CancellationToken stop)
         {
+            // The event log says where rows come from and why there are none: once per run and again after work ran out.
+            bool reportClaim = true, reportEmpty = true;
             try
             {
                 while (!stop.IsCancellationRequested)
@@ -361,14 +429,20 @@ namespace SubmitServ.Services
                     }
 
                     List<BillingClaimedRow> rows;
+                    var claimTime = System.Diagnostics.Stopwatch.StartNew();
                     try
                     {
                         rows = await _repo.ClaimAsync(oneShot ? oneShotCount : chunk, stop).ConfigureAwait(false);
                     }
-                    catch (OperationCanceledException) { break; }
+                    catch (Exception ex) when (stop.IsCancellationRequested)
+                    {
+                        LogEvent($"Stopped while still claiming rows ({claimTime.Elapsed.TotalSeconds:F1} s, {EreciptsRepository.TargetDescription()}); nothing was claimed. [{ex.GetType().Name}]");
+                        break;
+                    }
                     catch (Exception ex)
                     {
-                        LogEvent($"Claim failed: {ex.Message}. Retrying in 5 s.");
+                        LogEvent($"Claim failed on {EreciptsRepository.TargetDescription()}: {ex.GetBaseException().Message}. Retrying in 5 s.");
+                        if (EreciptsRepository.IsOutOfSpace(ex)) RaiseDbAlert(ex, "Nothing was claimed.");
                         if (oneShot) break;
                         await DelayAsync(5000, stop).ConfigureAwait(false);
                         continue;
@@ -376,6 +450,14 @@ namespace SubmitServ.Services
 
                     if (rows.Count == 0)
                     {
+                        if (reportEmpty)
+                        {
+                            reportEmpty = false;
+                            reportClaim = true;
+                            int done = Volatile.Read(ref _claimedTotal);
+                            if (done == 0) await ReportNothingToClaimAsync().ConfigureAwait(false);
+                            else LogEvent($"No more pending receipts ({done} claimed in this run).");
+                        }
                         if (oneShot)
                         {
                             Log($"No data to process at {DateTimeOffset.Now}", replace: true);
@@ -383,6 +465,13 @@ namespace SubmitServ.Services
                         }
                         await DelayAsync(IdlePollMs, stop).ConfigureAwait(false); // only idle when nothing is pending
                         continue;
+                    }
+
+                    if (reportClaim)
+                    {
+                        reportClaim = false;
+                        reportEmpty = true;
+                        LogEvent($"Claimed {rows.Count} receipt(s) in {claimTime.Elapsed.TotalSeconds:F1} s from {EreciptsRepository.TargetDescription()}.");
                     }
 
                     foreach (var row in rows)
@@ -400,6 +489,13 @@ namespace SubmitServ.Services
             {
                 writer.TryComplete();
             }
+        }
+
+        private async Task ReportNothingToClaimAsync()
+        {
+            var text = $"No receipts to claim on {EreciptsRepository.TargetDescription()}, {JobText}";
+            try { LogEvent($"{text}: {await _repo.DescribePendingAsync().ConfigureAwait(false)}."); }
+            catch (Exception ex) { LogEvent($"{text} (could not count the rows: {ex.GetBaseException().Message})."); }
         }
 
         private static async Task DelayAsync(int ms, CancellationToken ct)
@@ -514,13 +610,19 @@ namespace SubmitServ.Services
         private async Task<List<BillingResult>> SubmitGroupAsync(List<PreparedReceipt> group, List<PreparedReceipt> toRelease)
         {
             string body = BillingReceiptPreparer.BuildBody(group);
-            Interlocked.Increment(ref _inFlight);
+            if (Interlocked.Increment(ref _inFlight) == 1) Volatile.Write(ref _lastAnswerTicks, DateTime.UtcNow.Ticks);
             EtaSubmitOutcome outcome;
             try
             {
-                outcome = await BillingEtaClient.Instance.SubmitAsync(body, () => _stopCts.IsCancellationRequested, msg => LogEvent(msg)).ConfigureAwait(false);
+                Func<bool> stopping = () => _stopCts.IsCancellationRequested;
+                outcome = await BillingEtaClient.Instance.SubmitAsync(body, stopping, msg => LogEvent(msg),
+                    () => _rate.WaitAsync(group.Count, stopping)).ConfigureAwait(false);
             }
-            finally { Interlocked.Decrement(ref _inFlight); }
+            finally
+            {
+                Volatile.Write(ref _lastAnswerTicks, DateTime.UtcNow.Ticks);
+                Interlocked.Decrement(ref _inFlight);
+            }
 
             switch (outcome.Kind)
             {
@@ -547,6 +649,10 @@ namespace SubmitServ.Services
                     }
                     return mapped;
                 }
+
+                case EtaOutcomeKind.NotSent:
+                    toRelease.AddRange(group);   // stopped while waiting for its turn
+                    return new List<BillingResult>();
 
                 case EtaOutcomeKind.Transient:
                     // Not recorded as failed: give the rows back and pause claiming for 30 s.
@@ -608,9 +714,10 @@ namespace SubmitServ.Services
                     var failed = await WriteWithRetryAsync(buffer).ConfigureAwait(false);
                     if (failed.Count > 0)
                     {
-                        BillingBatchRepository.Spill(failed);
+                        _repo.Spill(failed);
                         Interlocked.Add(ref _unwritten, failed.Count);
-                        LogEvent($"DB write failed for {failed.Count} result(s) - saved to {BillingBatchRepository.SpillFilePath} and will be replayed at the next Start.");
+                        LogEvent($"DB write failed for {failed.Count} result(s) - saved to {_repo.SpillFilePath} and will be replayed at the next Start.");
+                        RaiseDbAlert(_repo.LastWriteError, $"{failed.Count} result(s) were sent to ETA but are not saved in the database (kept in {_repo.SpillFilePath}).");
                     }
                     buffer = new List<BillingResult>(FlushCount);
                     lastFlush = DateTime.UtcNow;
@@ -657,6 +764,14 @@ namespace SubmitServ.Services
 
         private int _progressTicks;
 
+        /// <summary>Shows that the run is alive while ETA has not answered (nothing else on the line changes then).</summary>
+        private string WaitingText()
+        {
+            if (Volatile.Read(ref _inFlight) == 0) return "";
+            var seconds = TimeSpan.FromTicks(DateTime.UtcNow.Ticks - Volatile.Read(ref _lastAnswerTicks)).TotalSeconds;
+            return seconds < 5 ? "" : $" (no answer from ETA for {seconds:F0} s)";
+        }
+
         private async Task ProgressLoopAsync(CancellationToken ct)
         {
             while (!ct.IsCancellationRequested)
@@ -665,7 +780,7 @@ namespace SubmitServ.Services
                 PushStats();
                 if (++_progressTicks % 20 == 0) _ = Task.Run(RefreshDbCountsAsync);   // re-read the DB totals about every 10 s
                 var s = GetSnapshot();
-                Log($"{Name} pipeline | claimed {Volatile.Read(ref _claimedTotal)} | queued {Volatile.Read(ref _queued)} | requests in flight {Volatile.Read(ref _inFlight)} | " +
+                Log($"{Name} pipeline | claimed {Volatile.Read(ref _claimedTotal)} | queued {Volatile.Read(ref _queued)} | requests in flight {Volatile.Read(ref _inFlight)}{WaitingText()} | " +
                     $"OK {s.Accepted - _dbAccepted} / rejected {s.Rejected} / failed {s.Failed - _dbFailed} | {s.Rate:F1} receipts/s" +
                     (Volatile.Read(ref _penaltyUntilTicks) > DateTime.UtcNow.Ticks ? " | ETA unavailable - paused" : ""), replace: true);
             }

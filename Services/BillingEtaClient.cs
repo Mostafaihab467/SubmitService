@@ -18,7 +18,9 @@ namespace SubmitServ.Services
         /// <summary>The whole request was refused (bad structure, size, duplicate, ...). Retrying the same body will not help.</summary>
         Permanent,
         /// <summary>Retries were exhausted for 429 / 5xx / timeout / network errors. Nothing was recorded.</summary>
-        Transient
+        Transient,
+        /// <summary>Stopped before anything was posted.</summary>
+        NotSent
     }
 
     public sealed class EtaSubmitOutcome
@@ -30,10 +32,10 @@ namespace SubmitServ.Services
     }
 
     /// <summary>
-    /// ETA client used ONLY by the Billing pipeline (the WinCash worker keeps using ETAApiRepository):
+    /// ETA client of the pipeline workers (Billing and WinCash):
     ///  - one shared HttpClient on a SocketsHttpHandler (pooled connections, HTTP/2 when offered, gzip);
     ///  - single-flight token cache (no thundering herd, short negative cache);
-    ///  - retries 429/5xx/timeouts/network errors with exponential backoff + jitter, honouring Retry-After;
+    ///  - retries 422/429/5xx/timeouts/network errors with exponential backoff + jitter, honouring Retry-After;
     ///  - no ServicePointManager callback at all: on .NET Core it never affected HttpClient, and adding it on every
     ///    call (old code) only made the delegate list grow. Default certificate validation is unchanged.
     /// </summary>
@@ -46,7 +48,7 @@ namespace SubmitServ.Services
         // constants are compile-time values and the instance is created lazily (a failure is NOT cached and is reported
         // with its real message).
         private const int MaxAttempts = 6;
-        private const int RequestTimeoutSeconds = 60;
+        private const int RequestTimeoutSeconds = 100;   // the HttpClient default the old service ran with
         private const int TokenFailureCacheSeconds = 3;
 
         private static readonly object InstanceLock = new object();
@@ -179,11 +181,18 @@ namespace SubmitServ.Services
             return TimeSpan.FromSeconds(seconds * jitter);
         }
 
+        private static async Task BackoffWaitAsync(TimeSpan delay, Func<bool> isStopping)
+        {
+            var until = DateTime.UtcNow + delay;
+            while (DateTime.UtcNow < until && !(isStopping?.Invoke() ?? false))
+                await Task.Delay(200).ConfigureAwait(false);
+        }
+
         /// <summary>
         /// POSTs one submission body. Never throws. <paramref name="isStopping"/> aborts the retry loop quickly
         /// (the request that is already on the wire is NOT cancelled, so its response can still be stored).
         /// </summary>
-        public async Task<EtaSubmitOutcome> SubmitAsync(string body, Func<bool> isStopping, Action<string> log)
+        public async Task<EtaSubmitOutcome> SubmitAsync(string body, Func<bool> isStopping, Action<string> log, Func<Task<bool>> waitForTurn)
         {
             string lastError = "unknown error";
             int lastStatus = 0;
@@ -199,9 +208,19 @@ namespace SubmitServ.Services
             {
                 HttpResponseMessage response = null;
                 string token = null;
+                var time = System.Diagnostics.Stopwatch.StartNew();
                 try
                 {
                     token = await GetTokenAsync().ConfigureAwait(false);
+
+                    // Every POST, retries included, waits for its place under the receipts-per-second cap. After the
+                    // token: requests that queued behind a slow token call would otherwise all leave at once.
+                    if (!await waitForTurn().ConfigureAwait(false))
+                    {
+                        if (attempt == 1) return new EtaSubmitOutcome { Kind = EtaOutcomeKind.NotSent, Error = "stopped" };
+                        break;
+                    }
+                    time.Restart();
 
                     using (var request = new HttpRequestMessage(HttpMethod.Post, AppSettings.ETAApiURL + "v1/receiptsubmissions"))
                     {
@@ -221,14 +240,16 @@ namespace SubmitServ.Services
                         lastError = "HTTP 401 Unauthorized (token refreshed)";
                         if (attempt < MaxAttempts) continue; // retry immediately with a fresh token
                     }
-                    else if (status == 408 || status == 429 || status >= 500)
+                    // 422 = ETA already has this exact submission (e.g. resent after a timeout): wait and retry, never
+                    // mark the receipts failed for it.
+                    else if (status == 408 || status == 422 || status == 429 || status >= 500)
                     {
                         lastError = $"HTTP {status}: {Truncate(json)}";
                         if (attempt < MaxAttempts && !(isStopping?.Invoke() ?? false))
                         {
                             var delay = Backoff(attempt, response);
                             log?.Invoke($"ETA returned HTTP {status}; retry {attempt}/{MaxAttempts - 1} in {delay.TotalSeconds:F1}s.");
-                            await Task.Delay(delay).ConfigureAwait(false);
+                            await BackoffWaitAsync(delay, isStopping).ConfigureAwait(false);
                             continue;
                         }
                     }
@@ -255,7 +276,7 @@ namespace SubmitServ.Services
                     }
                     else
                     {
-                        // other 4xx (403, 404, 422 ...): the request itself is wrong
+                        // other 4xx (403, 404 ...): the request itself is wrong
                         return new EtaSubmitOutcome { Kind = EtaOutcomeKind.Permanent, StatusCode = status, Error = $"HTTP {status}: {Truncate(json)}" };
                     }
                 }
@@ -265,8 +286,8 @@ namespace SubmitServ.Services
                     if (attempt < MaxAttempts && !(isStopping?.Invoke() ?? false))
                     {
                         var delay = Backoff(attempt, null);
-                        log?.Invoke($"ETA request failed ({lastError}); retry {attempt}/{MaxAttempts - 1} in {delay.TotalSeconds:F1}s.");
-                        await Task.Delay(delay).ConfigureAwait(false);
+                        log?.Invoke($"ETA request failed ({lastError}; {time.Elapsed.TotalSeconds:F0} s, {body.Length / 1024} KB); retry {attempt}/{MaxAttempts - 1} in {delay.TotalSeconds:F1}s.");
+                        await BackoffWaitAsync(delay, isStopping).ConfigureAwait(false);
                         continue;
                     }
                 }

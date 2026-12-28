@@ -33,9 +33,8 @@ namespace SubmitServ.Views
             txtRecipientEmails.Text = AppSettings.RecipientEmails;
             txtScheduleStart.Text = AppSettings.ScheduleStartTime;
             txtScheduleStop.Text = AppSettings.ScheduleStopTime;
-            txtBillingBatch.Text = AppSettings.BillingBatchSize.ToString(CultureInfo.InvariantCulture);
             txtBillingConcurrency.Text = AppSettings.BillingConcurrency.ToString(CultureInfo.InvariantCulture);
-            txtBillingChunk.Text = AppSettings.StatusLimit ?? "10";   // read-only here: edit it on the main window
+            txtWinCashConcurrency.Text = AppSettings.WinCashConcurrency.ToString(CultureInfo.InvariantCulture);
         }
 
         private sealed class Values
@@ -47,8 +46,8 @@ namespace SubmitServ.Views
             public string Recipients;
             public string Start;
             public string Stop;
-            public int BillingBatch;
             public int BillingConcurrency;
+            public int WinCashConcurrency;
         }
 
         /// <summary>Validates the form. Returns null (and shows the error) when something is invalid.</summary>
@@ -96,8 +95,7 @@ namespace SubmitServ.Views
                 txtError.Text = "Auto-stop time must be a time of day in HH:mm format (e.g. 02:00).";
                 return null;
             }
-            if (!TryInt(txtBillingBatch.Text, 1, 500, out v.BillingBatch)) { txtError.Text = "Receipts / request must be a whole number between 1 and 500."; return null; }
-            if (!TryInt(txtBillingConcurrency.Text, 1, 64, out v.BillingConcurrency)) { txtError.Text = "Concurrent requests must be a whole number between 1 and 64."; return null; }
+            if (!TryInt(txtBillingConcurrency.Text, 1, 64, out v.BillingConcurrency) || !TryInt(txtWinCashConcurrency.Text, 1, 64, out v.WinCashConcurrency)) { txtError.Text = "Concurrent requests must be a whole number between 1 and 64."; return null; }
 
             v.Start = start.ToString(@"hh\:mm");
             v.Stop = stop.ToString(@"hh\:mm");
@@ -131,8 +129,8 @@ namespace SubmitServ.Views
             AppSettings.RecipientEmails = v.Recipients;
             AppSettings.ScheduleStartTime = v.Start;
             AppSettings.ScheduleStopTime = v.Stop;
-            AppSettings.BillingBatchSize = v.BillingBatch;
             AppSettings.BillingConcurrency = v.BillingConcurrency;
+            AppSettings.WinCashConcurrency = v.WinCashConcurrency;
         }
 
         private void Save_Click(object sender, RoutedEventArgs e)

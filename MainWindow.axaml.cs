@@ -18,7 +18,7 @@ namespace SubmitServ
 
         // Two completely independent workers (own repository/timer/cancellation/stats/log).
         private readonly BillingPipelineWorker _billingWorker;   // batched, continuous pipeline
-        private readonly SubmitWorker _erlWorker;                 // WinCash: unchanged worker
+        private readonly BillingPipelineWorker _erlWorker;        // WinCash: same pipeline, own table
         private readonly WorkerLog _billingLog;
         private readonly WorkerLog _erlLog;
 
@@ -39,11 +39,11 @@ namespace SubmitServ
             _billingLog = new WorkerLog(text => txt_Status_Log.Text = text);
             _erlLog = new WorkerLog(text => txt_ERL_Log.Text = text);
 
-            _billingWorker = new BillingPipelineWorker("Billing")
+            _billingWorker = new BillingPipelineWorker("Billing", ReceiptSourceConfig.Billing)
             {
                 LogTarget = _billingLog
             };
-            _erlWorker = new SubmitWorker("WinCash", ReceiptSourceConfig.EReceiptLogs)
+            _erlWorker = new BillingPipelineWorker("WinCash", ReceiptSourceConfig.EReceiptLogs)
             {
                 LogTarget = _erlLog,
                 SendEmailAlerts = false  // e-mails switched off for now (set true for WinCash start/stop mails)
@@ -63,6 +63,11 @@ namespace SubmitServ
                     _erlScheduler.Disarm();
                     StopWorker(_erlWorker);
                 }
+                ShowAlert(title, message);
+            });
+            _billingWorker.DbWriteFailed += (title, message, full) => Dispatcher.UIThread.Post(() =>
+            {
+                if (full) StopWorker(_billingWorker);
                 ShowAlert(title, message);
             });
             _erlScheduler.StatusChanged += text => txt_ScheduleInfo.Text = text;
@@ -110,31 +115,20 @@ namespace SubmitServ
             try
             {
                 _erlScheduler.Dispose();
-                _erlWorker.CancelBatch();
 
-                if (_erlWorker.IsRunning)
+                // Graceful drain: requests already sent finish and their results are written to the DB;
+                // claimed rows that were never sent are released. Wait at most 15 s.
+                foreach (var worker in new[] { _billingWorker, _erlWorker })
                 {
-                    // Tell the support mailbox that the worker went away. Wait a few seconds at most.
-                    _erlWorker.Stop(WorkerChangeReason.Shutdown, "Application closed");
-                    Task.WhenAny(_erlWorker.PendingAlert, Task.Delay(TimeSpan.FromSeconds(3))).GetAwaiter().GetResult();
+                    if (worker.IsRunning) worker.Stop(WorkerChangeReason.Shutdown, "Application closed");
+                    else worker.CancelBatch();
                 }
+                Task.WhenAny(Task.WhenAll(_billingWorker.DrainTask, _erlWorker.DrainTask, _erlWorker.PendingAlert),
+                    Task.Delay(TimeSpan.FromSeconds(15))).GetAwaiter().GetResult();
             }
             catch (Exception ex)
             {
                 Console.WriteLine($"Error while closing: {ex.Message}");
-            }
-
-            try
-            {
-                // Billing: graceful drain - requests already sent finish and their results are written to the DB;
-                // claimed rows that were never sent are released. Wait at most 15 s.
-                if (_billingWorker.IsRunning) _billingWorker.Stop(WorkerChangeReason.Shutdown, "Application closed");
-                else _billingWorker.CancelBatch();
-                Task.WhenAny(_billingWorker.DrainTask, Task.Delay(TimeSpan.FromSeconds(15))).GetAwaiter().GetResult();
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"Error while draining Billing: {ex.Message}");
             }
         }
 
@@ -159,7 +153,8 @@ namespace SubmitServ
                 // Apply immediately: new schedule times are evaluated right away, the new
                 // SMTP/recipient values are read by the next alert.
                 _erlScheduler.ApplyConfig();
-                _billingLog.Event($"Billing performance settings saved (batch {AppSettings.BillingBatchSize}, concurrency {AppSettings.BillingConcurrency}, claim chunk {AppSettings.BillingClaimChunk}); they apply at the next Start Billing.");
+                _billingLog.Event($"Concurrent requests saved: {AppSettings.BillingConcurrency} (next Start).");
+                _erlLog.Event($"Concurrent requests saved: {AppSettings.WinCashConcurrency} (next Start).");
                 _erlLog.Event("Config saved: " +
                               $"email alerts {(AppSettings.EnableEmailAlerts ? "ON" : "OFF")}, " +
                               $"schedule {AppSettings.ScheduleStartTime} -> {AppSettings.ScheduleStopTime}.");
@@ -231,14 +226,6 @@ namespace SubmitServ
                 worker.CancelBatch();
         }
 
-        private static void StopWorker(SubmitWorker worker)
-        {
-            if (worker.IsRunning)
-                worker.Stop(WorkerChangeReason.Manual, "Manual stop by user");
-            else if (worker.IsBatchActive)
-                worker.CancelBatch();
-        }
-
         // ------------------------------------------------------------------ Job ID filters
 
         // A running worker keeps the job it started with. A wrong entry blocks the start (it must never mean "all jobs").
@@ -287,6 +274,26 @@ namespace SubmitServ
             AppSettings.StatusLimit = Limit.Text;
             AppSettings.connectionStr = Server.Text;
             AppSettings.qrURL = qrURLText.Text;
+            ApplyPerformanceFromUi();
+        }
+
+        // Applied when the field is left, so a new rate limit also reaches a running worker (batch size: next Start).
+        private void Performance_LostFocus(object sender, RoutedEventArgs e) => ApplyPerformanceFromUi();
+
+        // An invalid entry keeps the previous value; the field always shows the value in use.
+        private void ApplyPerformanceFromUi()
+        {
+            AppSettings.BillingBatchSize = ReadNumber(BillingBatch, AppSettings.BillingBatchSize, 500);
+            AppSettings.BillingMaxPerSecond = ReadNumber(BillingRate, AppSettings.BillingMaxPerSecond, 1000);
+            AppSettings.WinCashBatchSize = ReadNumber(WinCashBatch, AppSettings.WinCashBatchSize, 500);
+            AppSettings.WinCashMaxPerSecond = ReadNumber(WinCashRate, AppSettings.WinCashMaxPerSecond, 1000);
+        }
+
+        private static int ReadNumber(TextBox box, int current, int max)
+        {
+            var value = SettingsManager.ParseClamped(box.Text, current, 1, max);
+            box.Text = value.ToString();
+            return value;
         }
 
         private void LoadSettingsToUI()
@@ -296,6 +303,10 @@ namespace SubmitServ
             posserial.Text = AppSettings.posserial ?? "E1EA0240-3140-49CF-AFA6-25EC735E018A";
             pososversion.Text = AppSettings.pososversion ?? "Linux";
             Limit.Text = AppSettings.StatusLimit ?? "10";
+            BillingBatch.Text = AppSettings.BillingBatchSize.ToString();
+            BillingRate.Text = AppSettings.BillingMaxPerSecond.ToString();
+            WinCashBatch.Text = AppSettings.WinCashBatchSize.ToString();
+            WinCashRate.Text = AppSettings.WinCashMaxPerSecond.ToString();
             Server.Text = AppSettings.connectionStr ?? "Server=localhost;Database=TaxTech_Production;User Id=sa;Password=YourStrong@Passw0rd;TrustServerCertificate=True;MultipleActiveResultSets=true;";
             qrURLText.Text = AppSettings.qrURL ?? "https://invoicing.eta.gov.eg/receipts/search/";
         }

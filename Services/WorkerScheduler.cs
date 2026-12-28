@@ -27,7 +27,7 @@ namespace SubmitServ.Services
     /// </summary>
     public sealed class WorkerScheduler
     {
-        private readonly SubmitWorker _worker;
+        private readonly BillingPipelineWorker _worker;
         private readonly DispatcherTimer _timer;
         private bool _armed;
 
@@ -39,7 +39,7 @@ namespace SubmitServ.Services
         /// <summary>Raised whenever the schedule state/text changes (for the status label).</summary>
         public event Action<string> StatusChanged;
 
-        public WorkerScheduler(SubmitWorker worker)
+        public WorkerScheduler(BillingPipelineWorker worker)
         {
             _worker = worker;
             LoadTimesFromSettings();

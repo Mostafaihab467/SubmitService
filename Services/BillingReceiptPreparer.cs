@@ -98,18 +98,8 @@ namespace SubmitServ.Services
                     return p;
                 }
 
-                var rc = (JObject)receipts[0];
-                if (receipts.Count != 1)
-                {
-                    // Not expected (one log row = one receipt). Send it alone, unchanged, like the old path did.
-                    p.Solo = true;
-                    p.SoloBody = row.ETARequestPayload;
-                    p.ByteCount = Encoding.UTF8.GetByteCount(row.ETARequestPayload);
-                    FillQrFields(p, rc);
-                    return p;
-                }
-
-                if (ReceiptRebuilder.NeedsNewUuid(rc))
+                bool rebuilt = false;
+                foreach (var stale in receipts.OfType<JObject>().Where(ReceiptRebuilder.NeedsNewUuid).ToList())
                 {
                     var tools = ResolveTools();
                     // Sending a stale receipt unchanged would only get it rejected by ETA - and a rejection is final.
@@ -117,19 +107,31 @@ namespace SubmitServ.Services
                         throw new BillingInternalException("UUID regeneration is needed but the ETA toolkit service (IEReceiptToolsService) is not available.");
                     try
                     {
-                        await ReceiptRebuilder.RebuildAsync(rc, tools).ConfigureAwait(false);
+                        await ReceiptRebuilder.RebuildAsync(stale, tools).ConfigureAwait(false);
                         Interlocked.Exchange(ref _uuidFailStreak, 0);
+                        rebuilt = true;
                     }
                     catch (Exception ex)
                     {
-                        Console.WriteLine($"[Billing] UUID generation error for {row.EReceiptNumber}: {ex.Message}");
+                        Console.WriteLine($"[Pipeline] UUID generation error for {row.EReceiptNumber}: {ex.Message}");
                         // A clear per-receipt failure, unless it keeps happening - then the toolkit is broken and nothing is marked failed.
                         if (Interlocked.Increment(ref _uuidFailStreak) >= UuidFailureCircuitBreaker)
                             throw new BillingInternalException($"UUID generation failed {UuidFailureCircuitBreaker} times in a row ({ex.Message}).");
                         p.PrepareError = "UUID generation failed: " + ex.Message;
                         return p;
                     }
-                    p.NewPayload = root.ToString(Formatting.None);
+                }
+                if (rebuilt) p.NewPayload = root.ToString(Formatting.None);
+
+                var rc = (JObject)receipts[0];
+                if (receipts.Count != 1)
+                {
+                    // Not expected (one log row = one receipt). Send it alone.
+                    p.Solo = true;
+                    p.SoloBody = p.NewPayload ?? row.ETARequestPayload;
+                    p.ByteCount = Encoding.UTF8.GetByteCount(p.SoloBody);
+                    FillQrFields(p, rc);
+                    return p;
                 }
 
                 p.ReceiptJson = rc.ToString(Formatting.None);

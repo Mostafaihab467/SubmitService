@@ -40,14 +40,25 @@ namespace SubmitServ.Repository
     }
 
     /// <summary>
-    /// Data access used by the Billing pipeline worker: Entity Framework LINQ through the Billing
-    /// <see cref="ReceiptStore{T}"/> (no stored procedures).
+    /// Data access used by the pipeline worker (Billing and WinCash), through the <see cref="ReceiptStore{T}"/> of its source.
     /// </summary>
     public sealed class BillingBatchRepository
     {
-        private static IReceiptStore Store => ReceiptSourceConfig.Billing.Store;
+        private readonly ReceiptSourceConfig _source;
+        private readonly EreciptsRepository _single;
+        private IReceiptStore Store => _source.Store;
 
-        private readonly EreciptsRepository _single = new EreciptsRepository(ReceiptSourceConfig.Billing);
+        public BillingBatchRepository(ReceiptSourceConfig source)
+        {
+            _source = source;
+            _single = new EreciptsRepository(source);
+            // One file per source: the two tables have overlapping LogIDs.
+            SpillFilePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SubmitServ",
+                (source == ReceiptSourceConfig.Billing ? "billing" : "wincash") + "_unwritten.jsonl");
+        }
+
+        /// <summary>Why the last row-by-row write failed (null when nothing failed).</summary>
+        public Exception LastWriteError { get; private set; }
 
         /// <summary>When set, only receipts of this job are claimed and counted (null = all jobs).</summary>
         public long? JobId { get; set; }
@@ -67,6 +78,8 @@ namespace SubmitServ.Repository
             }).ToList();
         }
 
+        public Task<string> DescribePendingAsync() => Store.DescribePendingAsync(JobId);
+
         // ------------------------------------------------------------------ stats (read-only)
 
         /// <summary>Returns null on error (the caller keeps the previous values instead of showing 0).</summary>
@@ -83,7 +96,7 @@ namespace SubmitServ.Repository
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[Billing] Stats query error: {ex.Message}");
+                Console.WriteLine($"[{_source.Name}] Stats query error: {ex.Message}");
             }
             return null;
         }
@@ -106,12 +119,12 @@ namespace SubmitServ.Repository
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[Billing] Batch write failed, writing row by row: {ex.GetBaseException().Message}");
+                Console.WriteLine($"[{_source.Name}] Batch write failed, writing row by row: {ex.GetBaseException().Message}");
             }
 
             foreach (var r in results)
             {
-                bool ok = await _single.ETALogsAsync(r.LogID, r.EReceiptID, r.ETAUUID, r.ETAQRCode, r.ETAResponsePayload, r.Error).ConfigureAwait(false);
+                bool ok = await _single.ETALogsAsync(r.LogID, r.EReceiptID, r.ETAUUID, r.ETAQRCode, r.ETAResponsePayload, r.Error, ex => LastWriteError = ex).ConfigureAwait(false);
                 if (!ok) failed.Add(r);
             }
             return failed;
@@ -135,12 +148,11 @@ namespace SubmitServ.Repository
         /// Results that were accepted/rejected by ETA but could not be written to the DB (DB down) are appended
         /// here and replayed at the next Start, so a response is never lost.
         /// </summary>
-        public static readonly string SpillFilePath = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SubmitServ", "billing_unwritten.jsonl");
+        public string SpillFilePath { get; }
 
         private static readonly object SpillLock = new object();
 
-        public static void Spill(IEnumerable<BillingResult> results)
+        public void Spill(IEnumerable<BillingResult> results)
         {
             try
             {
@@ -152,12 +164,12 @@ namespace SubmitServ.Repository
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[Billing] Could not spill results to {SpillFilePath}: {ex.Message}");
+                Console.WriteLine($"[{_source.Name}] Could not spill results to {SpillFilePath}: {ex.Message}");
             }
         }
 
         /// <summary>Reads (and removes) the spill file. Returns an empty list if there is none.</summary>
-        public static List<BillingResult> TakeSpilled()
+        public List<BillingResult> TakeSpilled()
         {
             var list = new List<BillingResult>();
             try
@@ -176,7 +188,7 @@ namespace SubmitServ.Repository
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[Billing] Could not read spill file: {ex.Message}");
+                Console.WriteLine($"[{_source.Name}] Could not read spill file: {ex.Message}");
             }
             return list;
         }
