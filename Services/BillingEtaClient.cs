@@ -29,6 +29,8 @@ namespace SubmitServ.Services
         public SuccessModel Result { get; set; }
         public string Error { get; set; }
         public int StatusCode { get; set; }
+        /// <summary>At least one POST ended without a clear answer (timeout, 408, 422, 5xx): ETA may have the receipts.</summary>
+        public bool MaybeReceived { get; set; }
     }
 
     /// <summary>
@@ -192,10 +194,11 @@ namespace SubmitServ.Services
         /// POSTs one submission body. Never throws. <paramref name="isStopping"/> aborts the retry loop quickly
         /// (the request that is already on the wire is NOT cancelled, so its response can still be stored).
         /// </summary>
-        public async Task<EtaSubmitOutcome> SubmitAsync(string body, Func<bool> isStopping, Action<string> log, Func<Task<bool>> waitForTurn)
+        public async Task<EtaSubmitOutcome> SubmitAsync(string body, Func<bool> isStopping, Action<string> log)
         {
             string lastError = "unknown error";
             int lastStatus = 0;
+            bool maybeReceived = false;
 
             var configError = ValidateConfig();
             if (configError != null)
@@ -208,14 +211,13 @@ namespace SubmitServ.Services
             {
                 HttpResponseMessage response = null;
                 string token = null;
+                bool posting = false;
                 var time = System.Diagnostics.Stopwatch.StartNew();
                 try
                 {
                     token = await GetTokenAsync().ConfigureAwait(false);
 
-                    // Every POST, retries included, waits for its place under the receipts-per-second cap. After the
-                    // token: requests that queued behind a slow token call would otherwise all leave at once.
-                    if (!await waitForTurn().ConfigureAwait(false))
+                    if (isStopping?.Invoke() ?? false)
                     {
                         if (attempt == 1) return new EtaSubmitOutcome { Kind = EtaOutcomeKind.NotSent, Error = "stopped" };
                         break;
@@ -227,6 +229,7 @@ namespace SubmitServ.Services
                         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
                         request.Content = new StringContent(body, Encoding.UTF8, "application/json");
 
+                        posting = true;
                         response = await _http.SendAsync(request, HttpCompletionOption.ResponseContentRead).ConfigureAwait(false);
                     }
 
@@ -245,6 +248,12 @@ namespace SubmitServ.Services
                     else if (status == 408 || status == 422 || status == 429 || status >= 500)
                     {
                         lastError = $"HTTP {status}: {Truncate(json)}";
+                        if (status != 429) maybeReceived = true;
+                        if (status == 422)
+                        {
+                            EtaErrorLog.Write($"HTTP 422, attempt {attempt}/{MaxAttempts}, {body.Length / 1024} KB sent", json);
+                            log?.Invoke($"ETA answered HTTP 422: {(string.IsNullOrWhiteSpace(json) ? "(empty body)" : Truncate(json))} [full text: {EtaErrorLog.FilePath}]");
+                        }
                         if (attempt < MaxAttempts && !(isStopping?.Invoke() ?? false))
                         {
                             var delay = Backoff(attempt, response);
@@ -282,6 +291,7 @@ namespace SubmitServ.Services
                 }
                 catch (Exception ex) when (ex is HttpRequestException || ex is TaskCanceledException || ex is System.IO.IOException || ex is OperationCanceledException)
                 {
+                    if (posting) maybeReceived = true;
                     lastError = ex is TaskCanceledException || ex is OperationCanceledException ? "request timed out" : ex.Message;
                     if (attempt < MaxAttempts && !(isStopping?.Invoke() ?? false))
                     {
@@ -304,7 +314,7 @@ namespace SubmitServ.Services
                 break; // retries exhausted / stopping
             }
 
-            return new EtaSubmitOutcome { Kind = EtaOutcomeKind.Transient, StatusCode = lastStatus, Error = lastError };
+            return new EtaSubmitOutcome { Kind = EtaOutcomeKind.Transient, StatusCode = lastStatus, Error = lastError, MaybeReceived = maybeReceived };
         }
 
         /// <summary>Checks the settings the client needs; returns a clear message or null when everything is present.</summary>

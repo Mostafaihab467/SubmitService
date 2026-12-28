@@ -109,18 +109,11 @@
                             <TextBlock Text="Billing worker" Margin="0,0,0,4" 
                                        Foreground="{DynamicResource LabelForeground}" FontWeight="SemiBold"/>
                             <TextBox x:Name="BillingJobId" Watermark="Job ID (empty = all jobs)" Margin="0,0,0,8" />
-                            <Grid ColumnDefinitions="*,12,*" Margin="0,0,0,8">
-                                <StackPanel Grid.Column="0">
-                                    <TextBlock Text="Batch size (receipts / request)" FontSize="11" Margin="0,0,0,4"
-                                               Foreground="{DynamicResource LabelForeground}"/>
-                                    <TextBox x:Name="BillingBatch" LostFocus="Performance_LostFocus"/>
-                                </StackPanel>
-                                <StackPanel Grid.Column="2">
-                                    <TextBlock Text="Rate limit (receipts / second)" FontSize="11" Margin="0,0,0,4"
-                                               Foreground="{DynamicResource LabelForeground}"/>
-                                    <TextBox x:Name="BillingRate" LostFocus="Performance_LostFocus"/>
-                                </StackPanel>
-                            </Grid>
+                            <StackPanel Margin="0,0,0,8">
+                                <TextBlock Text="Batch size (receipts / request)" FontSize="11" Margin="0,0,0,4"
+                                           Foreground="{DynamicResource LabelForeground}"/>
+                                <TextBox x:Name="BillingBatch" LostFocus="Performance_LostFocus"/>
+                            </StackPanel>
                             <WrapPanel Margin="0,0,0,12">
                                 <Button x:Name="Billing_Start" Content="Start Billing" Width="210" 
                                         Margin="0,0,8,0" Click="Billing_Start_Click" />
@@ -131,18 +124,11 @@
                             <TextBlock Text="WinCash worker" Margin="0,0,0,4" 
                                        Foreground="{DynamicResource LabelForeground}" FontWeight="SemiBold"/>
                             <TextBox x:Name="WinCashJobId" Watermark="Job ID (empty = all jobs)" Margin="0,0,0,8" />
-                            <Grid ColumnDefinitions="*,12,*" Margin="0,0,0,8">
-                                <StackPanel Grid.Column="0">
-                                    <TextBlock Text="Batch size (receipts / request)" FontSize="11" Margin="0,0,0,4"
-                                               Foreground="{DynamicResource LabelForeground}"/>
-                                    <TextBox x:Name="WinCashBatch" LostFocus="Performance_LostFocus"/>
-                                </StackPanel>
-                                <StackPanel Grid.Column="2">
-                                    <TextBlock Text="Rate limit (receipts / second)" FontSize="11" Margin="0,0,0,4"
-                                               Foreground="{DynamicResource LabelForeground}"/>
-                                    <TextBox x:Name="WinCashRate" LostFocus="Performance_LostFocus"/>
-                                </StackPanel>
-                            </Grid>
+                            <StackPanel Margin="0,0,0,8">
+                                <TextBlock Text="Batch size (receipts / request)" FontSize="11" Margin="0,0,0,4"
+                                           Foreground="{DynamicResource LabelForeground}"/>
+                                <TextBox x:Name="WinCashBatch" LostFocus="Performance_LostFocus"/>
+                            </StackPanel>
                             <WrapPanel Margin="0,0,0,4">
                                 <Button x:Name="ERL_Start" Content="Start WinCash" Width="210" 
                                         Margin="0,0,8,0" Click="ERL_Start_Click" />

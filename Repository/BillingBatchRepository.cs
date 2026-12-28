@@ -15,6 +15,8 @@ namespace SubmitServ.Repository
         public long EReceiptID { get; set; }
         public string EReceiptNumber { get; set; }
         public string ETARequestPayload { get; set; }
+        /// <summary>An earlier POST of this row has no saved answer: ETA may already have the receipt under its current UUID.</summary>
+        public bool SentUnanswered { get; set; }
     }
 
     public enum BillingOutcome { Accepted, Rejected, Failed }
@@ -74,7 +76,8 @@ namespace SubmitServ.Repository
                 LogID = r.LogID.Value,
                 EReceiptID = r.EReceiptID.Value,
                 EReceiptNumber = r.EReceiptNumber,
-                ETARequestPayload = r.ETARequestPayload
+                ETARequestPayload = r.ETARequestPayload,
+                SentUnanswered = r.Error == PendingNote.Sent
             }).ToList();
         }
 
@@ -141,6 +144,16 @@ namespace SubmitServ.Repository
             if (logIds == null || logIds.Count == 0) return 0;
             return await Store.ReleaseAsync(logIds).ConfigureAwait(false);
         }
+
+        // ------------------------------------------------------------------ notes on pending rows
+
+        /// <summary>Must succeed BEFORE the rows are posted; throws otherwise.</summary>
+        public Task MarkSentAsync(IReadOnlyCollection<long> logIds) => Store.SetPendingNoteAsync(logIds, PendingNote.Sent);
+
+        /// <summary>For rows that certainly did not reach ETA.</summary>
+        public Task ClearSentAsync(IReadOnlyCollection<long> logIds) => Store.SetPendingNoteAsync(logIds, "");
+
+        public Task<int> HoldAsync(IReadOnlyCollection<long> logIds, string note) => Store.HoldAsync(logIds, note);
 
         // ------------------------------------------------------------------ local spill file
 

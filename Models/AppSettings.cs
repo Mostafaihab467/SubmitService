@@ -35,16 +35,13 @@ namespace SubmitServ
         public static string ScheduleStartTime { get; set; } = "04:00";
         public static string ScheduleStopTime { get; set; } = "02:00";
 
-        // ---- Worker performance (batched ETA submissions, pipeline). Applied at the next Start; the rate at once. ----
-        /// <summary>Receipts per ETA submission request (1..500; also capped by the max receipts per second).</summary>
+        // ---- Worker performance (batched ETA submissions, pipeline). Applied at the next Start. ----
+        /// <summary>Receipts per ETA submission request (1..500).</summary>
         public static int BillingBatchSize { get; set; } = 100;
         public static int WinCashBatchSize { get; set; } = 100;
         /// <summary>Concurrent ETA submission requests (1..64).</summary>
         public static int BillingConcurrency { get; set; } = 8;
         public static int WinCashConcurrency { get; set; } = 8;
-        /// <summary>Maximum receipts per second sent to ETA by that worker (1..1000).</summary>
-        public static int BillingMaxPerSecond { get; set; } = 25;
-        public static int WinCashMaxPerSecond { get; set; } = 25;
         /// <summary>Kept for existing settings files; not used.</summary>
         public static int BillingClaimChunk { get; set; } = 500;
     }

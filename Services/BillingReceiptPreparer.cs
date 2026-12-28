@@ -32,6 +32,10 @@ namespace SubmitServ.Services
         public string NewPayload;
         /// <summary>Set when the row cannot be submitted (invalid JSON ...). It is written back as failed.</summary>
         public string PrepareError;
+        /// <summary>Set when the row must not be sent now (a PendingNote "Held:" text). It stays pending.</summary>
+        public string HoldNote;
+        /// <summary>ETA may have received this receipt although no answer was saved.</summary>
+        public bool MaybeReceived;
         public int ByteCount;
     }
 
@@ -81,7 +85,7 @@ namespace SubmitServ.Services
 
         public static async Task<PreparedReceipt> PrepareAsync(BillingClaimedRow row)
         {
-            var p = new PreparedReceipt { Row = row, ReceiptNumber = row.EReceiptNumber };
+            var p = new PreparedReceipt { Row = row, ReceiptNumber = row.EReceiptNumber, MaybeReceived = row.SentUnanswered };
             try
             {
                 if (string.IsNullOrWhiteSpace(row.ETARequestPayload))
@@ -98,8 +102,23 @@ namespace SubmitServ.Services
                     return p;
                 }
 
+                var staleReceipts = receipts.OfType<JObject>().Where(ReceiptRebuilder.NeedsNewUuid).ToList();
+                // ETA rejects such a receipt, and leaves the others of the same request without a verdict: fail it here.
+                var negative = receipts.OfType<JObject>().Select(FindNegativeLine).FirstOrDefault(i => i >= 0, -1);
+                if (negative >= 0)
+                {
+                    p.PrepareError = $"Negative line, discount > sale @ #/itemData[{negative}]";   // Billing: varchar(50)
+                    return p;
+                }
+                if (row.SentUnanswered && staleReceipts.Count > 0)
+                {
+                    // A new UUID would make it a second receipt for the same sale if ETA has the first one.
+                    p.HoldNote = PendingNote.HeldUnanswered;
+                    return p;
+                }
+
                 bool rebuilt = false;
-                foreach (var stale in receipts.OfType<JObject>().Where(ReceiptRebuilder.NeedsNewUuid).ToList())
+                foreach (var stale in staleReceipts)
                 {
                     var tools = ResolveTools();
                     // Sending a stale receipt unchanged would only get it rejected by ETA - and a rejection is final.
@@ -148,6 +167,27 @@ namespace SubmitServ.Services
                 p.PrepareError = "Invalid ETARequestPayload: " + ex.Message;
                 return p;
             }
+        }
+
+        /// <summary>
+        /// Index of the first line with a negative amount (discount larger than the sale), -1 when there is none.
+        /// ETA answers ArrayItemNotValid for it.
+        /// </summary>
+        public static int FindNegativeLine(JObject receipt)
+        {
+            if (!(receipt?["itemData"] is JArray lines)) return -1;
+            for (int i = 0; i < lines.Count; i++)
+            {
+                if (lines[i] is JObject line && (IsNegative(line["netSale"]) || IsNegative(line["totalSale"]) || IsNegative(line["total"])))
+                    return i;
+            }
+            return -1;
+        }
+
+        private static bool IsNegative(JToken value)
+        {
+            return value != null && value.Type != JTokenType.Null &&
+                   decimal.TryParse(value.ToString(), NumberStyles.Float, CultureInfo.CurrentCulture, out var number) && number < 0;
         }
 
         private static void FillQrFields(PreparedReceipt p, JObject rc)

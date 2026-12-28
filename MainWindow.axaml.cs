@@ -251,6 +251,7 @@ namespace SubmitServ
                 return false;
             }
             _erlWorker.JobId = jobId;
+            _ = _erlWorker.RefreshDbCountsAsync();
             return true;
         }
 
@@ -277,16 +278,14 @@ namespace SubmitServ
             ApplyPerformanceFromUi();
         }
 
-        // Applied when the field is left, so a new rate limit also reaches a running worker (batch size: next Start).
+        // Applied when the field is left, used at the next Start.
         private void Performance_LostFocus(object sender, RoutedEventArgs e) => ApplyPerformanceFromUi();
 
         // An invalid entry keeps the previous value; the field always shows the value in use.
         private void ApplyPerformanceFromUi()
         {
             AppSettings.BillingBatchSize = ReadNumber(BillingBatch, AppSettings.BillingBatchSize, 500);
-            AppSettings.BillingMaxPerSecond = ReadNumber(BillingRate, AppSettings.BillingMaxPerSecond, 1000);
             AppSettings.WinCashBatchSize = ReadNumber(WinCashBatch, AppSettings.WinCashBatchSize, 500);
-            AppSettings.WinCashMaxPerSecond = ReadNumber(WinCashRate, AppSettings.WinCashMaxPerSecond, 1000);
         }
 
         private static int ReadNumber(TextBox box, int current, int max)
@@ -304,9 +303,7 @@ namespace SubmitServ
             pososversion.Text = AppSettings.pososversion ?? "Linux";
             Limit.Text = AppSettings.StatusLimit ?? "10";
             BillingBatch.Text = AppSettings.BillingBatchSize.ToString();
-            BillingRate.Text = AppSettings.BillingMaxPerSecond.ToString();
             WinCashBatch.Text = AppSettings.WinCashBatchSize.ToString();
-            WinCashRate.Text = AppSettings.WinCashMaxPerSecond.ToString();
             Server.Text = AppSettings.connectionStr ?? "Server=localhost;Database=TaxTech_Production;User Id=sa;Password=YourStrong@Passw0rd;TrustServerCertificate=True;MultipleActiveResultSets=true;";
             qrURLText.Text = AppSettings.qrURL ?? "https://invoicing.eta.gov.eg/receipts/search/";
         }

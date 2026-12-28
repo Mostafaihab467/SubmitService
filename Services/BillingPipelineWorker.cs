@@ -34,7 +34,6 @@ namespace SubmitServ.Services
     ///
     ///  * Claim: only a few seconds of work at a time (never more than the "limit" of the main window), only when the
     ///    queue is running low, and idles only when there is no pending work.
-    ///  * Rate: every POST waits for its turn under the worker's maximum receipts per second.
     ///  * Submitters (<c>BillingConcurrency</c>): each takes up to <c>BillingBatchSize</c> rows, prepares them
     ///    (single JSON parse, UUID regeneration only when needed), splits by size (&lt;= ~1.4 MB, &lt;= 500 receipts),
     ///    POSTs ONE request per batch with retry/backoff, and maps accepted/rejected documents back per receipt.
@@ -51,12 +50,12 @@ namespace SubmitServ.Services
         private const int IdlePollMs = 1000;
         private const int FlushCount = 200;
         private const int FlushMs = 250;
+        private const int FillMs = 300;               // how long a submitter waits for a full batch
         private const int MaxBodyBytes = 1_400_000;   // ETA limit is 1.5 MB per submission
         private const int MaxReceiptsPerRequest = 500; // ETA limit
 
         private readonly BillingBatchRepository _repo;
         private readonly bool _isBilling;
-        private readonly RateLimiter _rate;
         private bool _dbAlertRaised;
 
         // run state
@@ -101,13 +100,11 @@ namespace SubmitServ.Services
             Name = name;
             _isBilling = source == ReceiptSourceConfig.Billing;
             _repo = new BillingBatchRepository(source);
-            _rate = new RateLimiter(() => MaxPerSecond);
         }
 
-        private int MaxPerSecond => _isBilling ? AppSettings.BillingMaxPerSecond : AppSettings.WinCashMaxPerSecond;
         private int Concurrency => Math.Max(1, Math.Min(64, _isBilling ? AppSettings.BillingConcurrency : AppSettings.WinCashConcurrency));
-        /// <summary>Receipts per request; never more than one second's worth, so the cap holds in every second.</summary>
-        private int BatchSize => Math.Max(1, Math.Min(Math.Min(MaxReceiptsPerRequest, MaxPerSecond),
+        /// <summary>Receipts per request.</summary>
+        private int BatchSize => Math.Max(1, Math.Min(MaxReceiptsPerRequest,
             _isBilling ? AppSettings.BillingBatchSize : AppSettings.WinCashBatchSize));
 
         /// <summary>When true a mail is sent whenever this worker starts or stops.</summary>
@@ -265,7 +262,7 @@ namespace SubmitServ.Services
                 return;
             }
 
-            LogEvent($"{Name} worker STARTED ({detail}), {JobText}. limit={ParseLimit()}, receipts per ETA request={BatchSize}, concurrency={Concurrency}, max {MaxPerSecond} receipts/s.");
+            LogEvent($"{Name} worker STARTED ({detail}), {JobText}. limit={ParseLimit()}, receipts per ETA request={BatchSize}, concurrency={Concurrency}.");
             OnStateChanged(true, reason, detail);
         }
 
@@ -328,10 +325,10 @@ namespace SubmitServ.Services
             int concurrency = Concurrency;
             int batchSize = BatchSize;
             _dbAlertRaised = false;
-            // Claim only what can be sent within a few seconds, never more than the "limit" per claim: rows that
-            // are claimed early only sit there (and are stranded if the app is killed).
-            int chunk = Math.Min(Math.Min(ParseLimit(), 30000), Math.Max(batchSize, MaxPerSecond * 4));
-            int lowWater = Math.Max(batchSize, MaxPerSecond * 2);
+            // Keep one batch per submitter ready, never more than the "limit" per claim: rows that are claimed
+            // earlier only sit there (and are stranded if the app is killed).
+            int lowWater = batchSize * concurrency;
+            int chunk = Math.Min(ParseLimit(), lowWater);
 
             var queue = Channel.CreateUnbounded<BillingClaimedRow>(new UnboundedChannelOptions { SingleWriter = true });
             var results = Channel.CreateUnbounded<List<BillingResult>>(new UnboundedChannelOptions { SingleReader = true });
@@ -515,7 +512,14 @@ namespace SubmitServ.Services
                 {
                     if (stop.IsCancellationRequested) break;
                     if (!await reader.WaitToReadAsync(stop).ConfigureAwait(false)) break; // completed & empty
-                    while (taken.Count < batchSize && reader.TryRead(out var row)) taken.Add(row);
+                    // Claims can be small ("limit"): wait a moment for a full batch instead of sending many small requests.
+                    var fill = System.Diagnostics.Stopwatch.StartNew();
+                    while (true)
+                    {
+                        while (taken.Count < batchSize && reader.TryRead(out var row)) taken.Add(row);
+                        if (taken.Count >= batchSize || reader.Completion.IsCompleted || fill.ElapsedMilliseconds >= FillMs) break;
+                        await Task.Delay(20, stop).ConfigureAwait(false);   // stopped here: the rows are still in _unsent
+                    }
                 }
                 catch (OperationCanceledException) { break; }
                 if (taken.Count == 0) continue;
@@ -549,12 +553,21 @@ namespace SubmitServ.Services
             // 1) prepare (parse once, regenerate UUID only when needed)
             var prepared = new List<PreparedReceipt>(taken.Count);
             var immediate = new List<BillingResult>();
+            var held = new List<PreparedReceipt>();
             foreach (var row in taken)
             {
                 var p = await BillingReceiptPreparer.PrepareAsync(row).ConfigureAwait(false);
-                if (p.PrepareError != null) immediate.Add(BillingReceiptPreparer.FailedResult(row, p.PrepareError));
+                if (p.HoldNote != null) held.Add(p);
+                else if (p.PrepareError != null) immediate.Add(BillingReceiptPreparer.FailedResult(row, p.PrepareError));
                 else prepared.Add(p);
             }
+            foreach (var sameNote in held.GroupBy(p => p.HoldNote))
+            {
+                await _repo.HoldAsync(sameNote.Select(p => p.Row.LogID).ToList(), sameNote.Key).ConfigureAwait(false);
+                foreach (var p in sameNote) handled.Add(p.Row.LogID);
+                LogEvent($"{sameNote.Count()} receipt(s) NOT sent - {sameNote.Key}. LogID: {string.Join(", ", sameNote.Take(20).Select(p => p.Row.LogID))}{(sameNote.Count() > 20 ? ", ..." : "")}");
+            }
+
             // A new date/UUID is stored before sending. If this fails, the catch in SubmitLoopAsync releases the rows.
             var rebuilt = prepared.Where(p => p.NewPayload != null).Select(p => (p.Row.LogID, p.NewPayload)).ToList();
             if (rebuilt.Count > 0) await _repo.SavePayloadsAsync(rebuilt).ConfigureAwait(false);
@@ -563,7 +576,11 @@ namespace SubmitServ.Services
             {
                 CountResults(immediate);
                 resultWriter.TryWrite(immediate);
-                foreach (var r in immediate) handled.Add(r.LogID);
+                foreach (var r in immediate)
+                {
+                    handled.Add(r.LogID);
+                    LogEvent($"LogID {r.LogID} marked FAILED, not sent: {r.Error}");
+                }
             }
 
             // 2) split by receipt count and size
@@ -591,6 +608,8 @@ namespace SubmitServ.Services
             foreach (var group in requests)
             {
                 var toRelease = new List<PreparedReceipt>();
+                // Noted in the DB before the POST, so even a crash cannot lead to a second UUID. If this fails nothing is sent.
+                await _repo.MarkSentAsync(group.Select(p => p.Row.LogID).ToList()).ConfigureAwait(false);
                 var res = await SubmitGroupAsync(group, toRelease).ConfigureAwait(false);
                 if (res.Count > 0)
                 {
@@ -615,14 +634,15 @@ namespace SubmitServ.Services
             try
             {
                 Func<bool> stopping = () => _stopCts.IsCancellationRequested;
-                outcome = await BillingEtaClient.Instance.SubmitAsync(body, stopping, msg => LogEvent(msg),
-                    () => _rate.WaitAsync(group.Count, stopping)).ConfigureAwait(false);
+                outcome = await BillingEtaClient.Instance.SubmitAsync(body, stopping, msg => LogEvent(msg)).ConfigureAwait(false);
             }
             finally
             {
                 Volatile.Write(ref _lastAnswerTicks, DateTime.UtcNow.Ticks);
                 Interlocked.Decrement(ref _inFlight);
             }
+
+            if (outcome.MaybeReceived) foreach (var p in group) p.MaybeReceived = true;
 
             switch (outcome.Kind)
             {
@@ -651,7 +671,7 @@ namespace SubmitServ.Services
                 }
 
                 case EtaOutcomeKind.NotSent:
-                    toRelease.AddRange(group);   // stopped while waiting for its turn
+                    toRelease.AddRange(group);   // stopped before the POST
                     return new List<BillingResult>();
 
                 case EtaOutcomeKind.Transient:
@@ -675,9 +695,16 @@ namespace SubmitServ.Services
             }
         }
 
-        private Task ReleaseAfterTransientAsync(List<PreparedReceipt> items)
+        private async Task ReleaseAfterTransientAsync(List<PreparedReceipt> items)
         {
-            return ReleaseIdsAsync(items.Select(i => i.Row.LogID).ToList());
+            var notReceived = items.Where(i => !i.MaybeReceived).Select(i => i.Row.LogID).ToList();
+            if (notReceived.Count > 0)
+            {
+                // If this fails the note stays: the receipt keeps its UUID, which is the safe side.
+                try { await _repo.ClearSentAsync(notReceived).ConfigureAwait(false); }
+                catch (Exception ex) { LogEvent("Could not clear the 'sent' note: " + ex.Message); }
+            }
+            await ReleaseIdsAsync(items.Select(i => i.Row.LogID).ToList()).ConfigureAwait(false);
         }
 
         private async Task ReleaseIdsAsync(List<long> ids)
