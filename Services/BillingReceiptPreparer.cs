@@ -103,6 +103,12 @@ namespace SubmitServ.Services
                 }
 
                 var staleReceipts = receipts.OfType<JObject>().Where(ReceiptRebuilder.NeedsNewUuid).ToList();
+                if (row.AcceptedBefore && staleReceipts.Count > 0)
+                {
+                    // A new UUID would register the same sale a second time.
+                    p.HoldNote = PendingNote.HeldAccepted;
+                    return p;
+                }
                 // ETA rejects such a receipt, and leaves the others of the same request without a verdict: fail it here.
                 var negative = receipts.OfType<JObject>().Select(FindNegativeLine).FirstOrDefault(i => i >= 0, -1);
                 if (negative >= 0)

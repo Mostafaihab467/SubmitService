@@ -29,6 +29,8 @@ namespace SubmitServ.Models
         public string ETAQRCode { get; set; }
         public string ETAUUID { get; set; }
         public string Error { get; set; }
+        /// <summary>The row holds a saved acceptance from ETA.</summary>
+        public bool AcceptedBefore { get; set; }
         public byte? EReceiptSource { get; set; }
         public string EReceiptStatus { get; set; }
     }

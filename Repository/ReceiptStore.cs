@@ -20,6 +20,9 @@ namespace SubmitServ.Repository
 
         /// <summary>Not claimed until somebody checks the ETA portal and clears Error (or records the acceptance).</summary>
         public const string HeldUnanswered = "Held: sent without answer, check ETA portal";
+
+        /// <summary>ETA accepted it before and it is too old to send unchanged (or the resend was refused): never a new UUID.</summary>
+        public const string HeldAccepted = "Held: accepted before, check ETA portal";
     }
 
     /// <summary>LINQ replacement of the ForSubmit / Submitted stored procedures for one log table.</summary>
@@ -61,7 +64,7 @@ namespace SubmitServ.Repository
         private IQueryable<T> Ready(ReceiptDbContext db, long? jobId)
         {
             return Source(db, jobId).Where(r => !r.IsSendTosubmit && r.SubmitStatus == 1 && r.EReceiptID > 0
-                && r.ETARequestPayload != null && (r.Error == null || r.Error != PendingNote.HeldUnanswered));
+                && r.ETARequestPayload != null && (r.Error == null || (r.Error != PendingNote.HeldUnanswered && r.Error != PendingNote.HeldAccepted)));
         }
 
         /// <summary>
@@ -96,7 +99,9 @@ namespace SubmitServ.Repository
                             EReceiptID = r.EReceiptID,
                             EReceiptNumber = r.EReceiptNumber,
                             ETARequestPayload = r.ETARequestPayload,
-                            Error = r.Error
+                            Error = r.Error,
+                            // the saved answer of an earlier acceptance survives a reset of SubmitStatus
+                            AcceptedBefore = r.ETAResponsePayload != null && r.ETAResponsePayload.Contains("\"acceptedDocuments\":[{")
                         }).ToListAsync(ct).ConfigureAwait(false));
                 }
 
@@ -119,7 +124,7 @@ namespace SubmitServ.Repository
             int claimed = await waiting.CountAsync(r => r.IsSendTosubmit).ConfigureAwait(false);
             int notSendable = await waiting.CountAsync(r => !r.IsSendTosubmit && (r.EReceiptID <= 0 || r.ETARequestPayload == null)).ConfigureAwait(false);
             int held = await waiting.CountAsync(r => !r.IsSendTosubmit && r.EReceiptID > 0 && r.ETARequestPayload != null
-                && r.Error == PendingNote.HeldUnanswered).ConfigureAwait(false);
+                && (r.Error == PendingNote.HeldUnanswered || r.Error == PendingNote.HeldAccepted)).ConfigureAwait(false);
             int ready = await Ready(db, jobId).CountAsync().ConfigureAwait(false);
             int all = await Source(db, jobId).CountAsync().ConfigureAwait(false);
             return $"{all} row(s) in the source; waiting for a result (SubmitStatus 1): {ready} ready to send, {held} held (see the Error column), " +

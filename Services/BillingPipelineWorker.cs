@@ -572,6 +572,7 @@ namespace SubmitServ.Services
             var rebuilt = prepared.Where(p => p.NewPayload != null).Select(p => (p.Row.LogID, p.NewPayload)).ToList();
             if (rebuilt.Count > 0) await _repo.SavePayloadsAsync(rebuilt).ConfigureAwait(false);
 
+            await KeepAcceptanceAsync(immediate, taken, handled).ConfigureAwait(false);
             if (immediate.Count > 0)
             {
                 CountResults(immediate);
@@ -611,6 +612,7 @@ namespace SubmitServ.Services
                 // Noted in the DB before the POST, so even a crash cannot lead to a second UUID. If this fails nothing is sent.
                 await _repo.MarkSentAsync(group.Select(p => p.Row.LogID).ToList()).ConfigureAwait(false);
                 var res = await SubmitGroupAsync(group, toRelease).ConfigureAwait(false);
+                await KeepAcceptanceAsync(res, taken, handled).ConfigureAwait(false);
                 if (res.Count > 0)
                 {
                     CountResults(res);
@@ -623,6 +625,23 @@ namespace SubmitServ.Services
                     foreach (var p in toRelease) handled.Add(p.Row.LogID);
                 }
             }
+        }
+
+        /// <summary>
+        /// A refused resend of a receipt ETA accepted before is held, not written as failed: that would erase the saved
+        /// acceptance, and after the next reset the receipt would get a new UUID.
+        /// </summary>
+        private async Task KeepAcceptanceAsync(List<BillingResult> results, List<BillingClaimedRow> taken, HashSet<long> handled)
+        {
+            if (results.All(r => r.Outcome == BillingOutcome.Accepted)) return;
+            var before = taken.Where(r => r.AcceptedBefore).Select(r => r.LogID).ToHashSet();
+            var keep = results.Where(r => r.Outcome != BillingOutcome.Accepted && before.Contains(r.LogID)).ToList();
+            if (keep.Count == 0) return;
+
+            var ids = keep.Select(r => r.LogID).ToList();
+            await _repo.HoldAsync(ids, PendingNote.HeldAccepted).ConfigureAwait(false);
+            foreach (var r in keep) { results.Remove(r); handled.Add(r.LogID); }
+            LogEvent($"{keep.Count} receipt(s) accepted before were refused now ({keep[0].Error}); {PendingNote.HeldAccepted}. LogID: {string.Join(", ", ids.Take(20))}{(ids.Count > 20 ? ", ..." : "")}");
         }
 
         /// <summary>Submits one group; bisects it when ETA refuses the whole request; collects rows to release on transient failure.</summary>

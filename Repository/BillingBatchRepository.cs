@@ -17,6 +17,8 @@ namespace SubmitServ.Repository
         public string ETARequestPayload { get; set; }
         /// <summary>An earlier POST of this row has no saved answer: ETA may already have the receipt under its current UUID.</summary>
         public bool SentUnanswered { get; set; }
+        /// <summary>ETA accepted this row before: it must never get another UUID.</summary>
+        public bool AcceptedBefore { get; set; }
     }
 
     public enum BillingOutcome { Accepted, Rejected, Failed }
@@ -77,7 +79,8 @@ namespace SubmitServ.Repository
                 EReceiptID = r.EReceiptID.Value,
                 EReceiptNumber = r.EReceiptNumber,
                 ETARequestPayload = r.ETARequestPayload,
-                SentUnanswered = r.Error == PendingNote.Sent
+                SentUnanswered = r.Error == PendingNote.Sent,
+                AcceptedBefore = r.AcceptedBefore
             }).ToList();
         }
 
