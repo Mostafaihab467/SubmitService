@@ -1,0 +1,9 @@
+# One exe for Windows Server 2008 R2 and newer, with nothing to install on the server.
+[build]
+target = "x86_64-win7-windows-msvc"
+
+[unstable]
+build-std = ["std", "panic_unwind"]
+
+[target.x86_64-win7-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
