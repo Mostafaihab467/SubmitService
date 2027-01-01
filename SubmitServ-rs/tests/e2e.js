@@ -11,6 +11,7 @@ const eta = require('../reference/eta-uuid.js');
 const exe = process.argv[2] || path.join(__dirname, '../target/x86_64-win7-windows-msvc/release/SubmitServ.exe');
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'submitserv-e2e-'));
 const PORT = 18766;
+const slow = process.env.SUBMITSERV_ODBC_DRIVER === 'SQL Server'; // the old driver takes seconds to connect here
 
 function sql(text) {
   const file = path.join(home, 'q.sql');
@@ -62,8 +63,8 @@ function run(source, args, env = {}) {
     let out = '';
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { out += d; });
-    const timer = setTimeout(() => { child.kill(); reject(new Error('timed out\n' + out)); }, 90000);
-    child.on('exit', (code) => { clearTimeout(timer); code === 0 ? resolve(out) : reject(new Error(`exit ${code}\n${out}`)); });
+    const timer = setTimeout(() => { child.kill(); reject(new Error('timed out\n' + out)); }, 240000);
+    child.on('exit', (code) => { clearTimeout(timer); if (process.env.E2E_SHOW) console.log(out); code === 0 ? resolve(out) : reject(new Error(`exit ${code}\n${out}`)); });
   });
 }
 
@@ -109,7 +110,7 @@ const SAVED = '{"submissionId":"S","acceptedDocuments":[{"uuid":"x"}]}';
 async function scenarios() {
   clear(); mode = 'timeout'; settings();
   add([1, fresh, '10.0'], [2, fresh, '-92.00000'], [3, old, '10.0', SENT], [4, fresh, '-5.0', 'Held: negative item line']);
-  await run(billing ? 'billing' : 'wincash', ['--seconds', '4']);
+  await run(billing ? 'billing' : 'wincash', ['--seconds', slow ? '25' : '4']);
   const source = billing ? 'billing' : 'wincash';
   check('504/422 keeps pending + note', row(1), '1|0|' + SENT);
   check('negative failed with error', row(2), '3|1|' + NEGATIVE);
@@ -127,7 +128,7 @@ async function scenarios() {
 
   clear(); mode = 'notoken';
   add([6, fresh, '10.0']);
-  await run(source, ['--seconds', '3']);
+  await run(source, ['--seconds', slow ? '20' : '3']);
   check('no token: released, note removed', row(6), '1|0|');
 
   clear(); mode = 'ok';

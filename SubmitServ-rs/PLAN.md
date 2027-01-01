@@ -156,10 +156,17 @@ Each phase ends with a check that must pass before the next.
 - 20,000 receipts of 2,450 characters on this PC, 8 requests x 100: 2,151 receipts/s with a fake ETA answering in 300 ms, 2,894 with no delay, peak memory 34 MB. The .NET app was not measured on the same data (running idle at the time: 158 MB, peak 282 MB).
 - `dist/SubmitServ.exe`: 3.9 MB, none of the newer Windows functions checked for.
 
+### Added (1 January 2027)
+
+- Benchmark window (live step timings per service, rolled-back database test) and Indexes window (SQL only, creates nothing).
+- Results saved with one statement per table for up to 200 rows; totals recounted at start, end and every 5 minutes.
+- Fixed: with the built-in `SQL Server` ODBC driver results could not be saved (empty text declared size 0). All end-to-end checks pass with that driver and with Driver 18.
+- 20,000 receipts, fake ETA answering in 300 ms: 2,218/s with no finished rows; 548/s with 2,000,000 finished rows and no index; 2,110/s with the pending-rows index.
+
 ### Not verified
 
 - Not run on Windows Server 2008 R2.
 - Not run against the real ETA API, so TLS to it from the server is unproven.
-- SQL login and the old built-in ODBC driver: only Windows login with ODBC Driver 18 was tested.
+- SQL login: only Windows login was tested.
 - SMTP sending was not tested (no relay here).
 - SQL Server 2008: tested on the local, newer SQL Server only.

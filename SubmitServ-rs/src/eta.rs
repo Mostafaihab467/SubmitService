@@ -117,6 +117,12 @@ impl Client {
         }
     }
 
+    /// Gets a fresh token, to time the round trip.
+    pub fn sign_in(&self, s: &Settings) -> Result<(), String> {
+        *self.token.lock().unwrap_or_else(|e| e.into_inner()) = Token::default();
+        self.token(s).map(|_| ())
+    }
+
     /// POSTs one submission. `stop` ends the retry loop; a request already on the wire is not cancelled.
     pub fn submit(&self, s: &Settings, body: &str, stop: &AtomicBool, log: &Log) -> Submit {
         if s.client_id.trim().is_empty() || s.client_secret.trim().is_empty() {

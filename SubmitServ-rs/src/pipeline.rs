@@ -1,4 +1,5 @@
 //! claim (small chunks) -> queue -> N submitters -> results -> one writer
+use crate::bench::{Step, Timings};
 use crate::config::{clamped, folder, Settings};
 use crate::db::{target, Counts, Db, DbError, Source};
 use crate::eta::{Client, Submit};
@@ -18,6 +19,8 @@ const FLUSH: Duration = Duration::from_millis(250);
 const FILL: Duration = Duration::from_millis(300); // how long a submitter waits for a full batch
 const MAX_BODY: usize = 1_400_000; // ETA limit is 1.5 MB
 const PENALTY: Duration = Duration::from_secs(30);
+/// Totals are counted at the start and end of a run; in between the session counters are added to them.
+pub const RECOUNT: Duration = Duration::from_secs(300);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -27,6 +30,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub struct Worker {
     pub source: Source,
     pub log: Arc<Log>,
+    pub timings: Timings,
     client: Arc<Client>,
     /// A run is active (claiming or draining).
     pub busy: AtomicBool,
@@ -61,6 +65,7 @@ impl Worker {
         Arc::new(Worker {
             source,
             log: Arc::default(),
+            timings: Timings::default(),
             client,
             busy: AtomicBool::new(false),
             stop: Arc::default(),
@@ -165,6 +170,14 @@ impl Worker {
         self.stop.store(true, Ordering::SeqCst);
     }
 
+    /// Runs one step and adds its time to the benchmark table.
+    fn timed<T>(&self, step: Step, rows: usize, work: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let value = work();
+        self.timings.add(step, rows, start.elapsed());
+        value
+    }
+
     fn sleep(&self, time: Duration) {
         let until = Instant::now() + time;
         while Instant::now() < until && !self.stop.load(Ordering::Relaxed) {
@@ -199,6 +212,7 @@ impl Worker {
             self.log.event("WARNING: 'Hold receipts ETA already accepted' is OFF - old ones are sent again with a new UUID and counted twice by ETA.");
         }
         self.replay_spill(s);
+        self.timings.start(concurrency);
 
         let (row_tx, row_rx) = bounded::<Row>(low_water * 2);
         let (done_tx, done_rx) = bounded::<Vec<Done>>(concurrency * 2);
@@ -216,6 +230,8 @@ impl Worker {
             drop(done_tx);
             self.fetch_loop(s, row_tx, one_shot, limit, low_water);
         });
+
+        self.timings.finish();
 
         // claimed but never sent: back to pending
         let mut ids = leftover.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -237,11 +253,11 @@ impl Worker {
         let server = target(&s.connection);
         let worker_job = *lock(&self.job);
         while !self.stop.load(Ordering::Relaxed) {
-            if last_counts.elapsed() > Duration::from_secs(10) {
+            if last_counts.elapsed() > RECOUNT {
                 last_counts = Instant::now();
                 if let Some(open) = &db {
                     let base = (self.accepted.load(Ordering::Relaxed), self.rejected.load(Ordering::Relaxed) + self.failed.load(Ordering::Relaxed));
-                    if let Ok(counts) = open.counts() {
+                    if let Ok(counts) = self.timed(Step::Count, 0, || open.counts()) {
                         *lock(&self.db_counts) = (counts, base.0, base.1);
                     }
                 }
@@ -265,6 +281,11 @@ impl Worker {
                     result
                 }),
             };
+            if let Ok(c) = &claimed {
+                if !c.is_empty() {
+                    self.timings.add(Step::Claim, c.len(), started.elapsed());
+                }
+            }
             let claimed = match claimed {
                 Ok(c) => c,
                 Err(e) => {
@@ -418,6 +439,8 @@ impl Worker {
         let mut failed = Vec::new();
         let mut held: HashMap<&str, Vec<i64>> = HashMap::new();
         let mut payloads = Vec::new();
+        let preparing = Instant::now();
+        let total = taken.len();
         for mut row in taken {
             // box unticked: treat it like any other pending receipt
             row.accepted_before &= s.hold_accepted;
@@ -433,12 +456,13 @@ impl Worker {
                 Ready::Hold(id, note) => held.entry(note).or_default().push(id.log_id),
             }
         }
+        self.timings.add(Step::Prepare, total, preparing.elapsed());
         for (note, ids) in held {
             self.hold(db, &ids, note, unresolved)?;
         }
         // a new date/UUID is stored before sending
         if !payloads.is_empty() {
-            db.save_payloads(&payloads)?;
+            self.timed(Step::SaveDates, payloads.len(), || db.save_payloads(&payloads))?;
         }
         drop(payloads);
         for d in &failed {
@@ -469,7 +493,7 @@ impl Worker {
         for mut group in groups {
             let ids: Vec<i64> = group.iter().map(|p| p.row.log_id).collect();
             // noted before the POST, so even a crash cannot lead to a second UUID; if this fails nothing is sent
-            db.note(&ids, receipt::SENT)?;
+            self.timed(Step::MarkSent, ids.len(), || db.note(&ids, receipt::SENT))?;
             let mut release = Vec::new();
             let done = self.submit_group(s, &(0..group.len()).collect::<Vec<_>>(), &mut group, &mut release);
             self.deliver(db, done, &rows, results, unresolved)?;
@@ -496,7 +520,7 @@ impl Worker {
         let items: Vec<&Prepared> = which.iter().map(|&i| &group[i]).collect();
         let body = receipt::body(&items);
         self.in_flight.fetch_add(1, Ordering::Relaxed);
-        let outcome = self.client.submit(s, &body, &self.stop, &self.log);
+        let outcome = self.timed(Step::Eta, which.len(), || self.client.submit(s, &body, &self.stop, &self.log));
         self.in_flight.fetch_sub(1, Ordering::Relaxed);
         drop(body);
         match outcome {
@@ -560,7 +584,7 @@ impl Worker {
                 Err(RecvTimeoutError::Disconnected) => false,
             };
             if !buffer.is_empty() && (!open || buffer.len() >= FLUSH_COUNT || flushed.elapsed() >= FLUSH) {
-                let (unwritten, full) = self.write(s, &mut db, &buffer);
+                let (unwritten, full) = self.timed(Step::Save, buffer.len(), || self.write(s, &mut db, &buffer));
                 if !unwritten.is_empty() {
                     let path = self.spill_path();
                     self.spill(&unwritten);

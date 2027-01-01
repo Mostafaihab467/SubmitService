@@ -36,6 +36,13 @@ fn app() -> Option<Rc<App>> {
 enum Action {
     Theme,
     Config,
+    Bench,
+    Retest,
+    CopyBench,
+    CloseBench,
+    Indexes,
+    Copy,
+    CloseReport,
     Start(usize),
     Stop(usize),
     Clear(usize),
@@ -127,7 +134,17 @@ struct App {
     left_form: Form,
     dialog_form: Form,
     scroll: Cell<i32>,
-    top_buttons: [Button; 2],
+    top_buttons: [Button; 4],
+    report: HWND,
+    report_text: HWND,
+    report_buttons: [Button; 2],
+    client: Arc<Client>,
+    report_result: Arc<Mutex<Option<String>>>,
+    bench: HWND,
+    bench_buttons: [Button; 3],
+    bench_result: Arc<Mutex<Option<crate::bench::Test>>>,
+    bench_test: RefCell<Option<crate::bench::Test>>,
+    testing: Cell<bool>,
     credentials: [HWND; 6],
     connection: HWND,
     schedule_area: RECT,
@@ -284,19 +301,19 @@ impl App {
     }
 
     fn button_at(&self, hwnd: HWND) -> Option<&Button> {
-        self.top_buttons.iter().chain(&self.left_form.buttons).chain(&self.dialog_form.buttons).find(|b| b.hwnd == hwnd)
+        self.top_buttons.iter().chain(&self.left_form.buttons).chain(&self.dialog_form.buttons).chain(&self.report_buttons).chain(&self.bench_buttons).find(|b| b.hwnd == hwnd)
     }
 
     fn apply_theme(&self) {
         let dark = self.dark.get();
-        for hwnd in [self.main, self.dialog] {
+        for hwnd in [self.main, self.dialog, self.report, self.bench] {
             title_bar(hwnd, dark);
         }
-        for hwnd in [self.left, self.panels[0].log, self.panels[1].log, self.connection] {
+        for hwnd in [self.left, self.panels[0].log, self.panels[1].log, self.connection, self.report_text] {
             scroll_theme(hwnd, dark);
         }
         set_text(self.top_buttons[0].hwnd, if dark { "☀  Light Mode" } else { "🌙  Dark Mode" });
-        for hwnd in [self.main, self.dialog] {
+        for hwnd in [self.main, self.dialog, self.report, self.bench] {
             self.redraw(hwnd);
         }
     }
@@ -306,7 +323,8 @@ impl App {
     fn draw_button(&self, item: &DRAWITEMSTRUCT) {
         let Some(button) = self.button_at(item.hwndItem) else { return };
         let p = self.palette();
-        let parent_color = if button.action == Action::Theme || button.action == Action::Config { p.window } else { p.panel };
+        let on_window = matches!(button.action, Action::Theme | Action::Config | Action::Bench | Action::Indexes | Action::Copy | Action::CloseReport | Action::Retest | Action::CopyBench | Action::CloseBench);
+        let parent_color = if on_window { p.window } else { p.panel };
         unsafe {
             let brush = CreateSolidBrush(parent_color);
             FillRect(item.hDC, &item.rcItem, brush);
@@ -412,6 +430,8 @@ impl App {
         let (w, h) = (client.right, client.bottom);
         move_to(self.top_buttons[0].hwnd, rect(w - px(16 + 130), px(16), px(130), px(32)));
         move_to(self.top_buttons[1].hwnd, rect(w - px(16 + 130 + 8 + 110), px(16), px(110), px(32)));
+        move_to(self.top_buttons[2].hwnd, rect(w - px(16 + 130 + 8 + 110 + 8 + 110), px(16), px(110), px(32)));
+        move_to(self.top_buttons[3].hwnd, rect(w - px(16 + 130 + 8 + 110 + 8 + 110 + 8 + 130), px(16), px(130), px(32)));
         move_to(self.left, rect(px(17), px(61), px(LEFT_WIDTH - 2), h - px(78)));
         self.update_scroll();
 
@@ -605,7 +625,7 @@ impl App {
             self.follow_schedule();
         }
         // one-batch runs and idle workers: refresh the totals now and then
-        if self.counted.get().elapsed() >= Duration::from_secs(60) {
+        if self.counted.get().elapsed() >= crate::pipeline::RECOUNT {
             self.counted.set(Instant::now());
             let s = self.settings.borrow().clone();
             for panel in self.panels.iter().filter(|p| !p.worker.busy.load(Ordering::SeqCst)) {
@@ -651,6 +671,22 @@ impl App {
                     message_box(self.main, if full { "Database is FULL" } else { "Cannot write to the database" }, &body, MB_ICONERROR);
                     self.alerting.set(false);
                 }
+            }
+        }
+        let report = self.report_result.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(text) = report {
+            set_text(self.report_text, &text.replace('\n', "\r\n"));
+        }
+        let tested = self.bench_result.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(test) = tested {
+            *self.bench_test.borrow_mut() = Some(test);
+            self.testing.set(false);
+            self.redraw(self.bench);
+        }
+        // live: the run table follows every batch
+        if unsafe { IsWindowVisible(self.bench) } != 0 {
+            unsafe {
+                InvalidateRect(self.bench, null(), 0);
             }
         }
         let result = self.test_result.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -742,8 +778,213 @@ impl App {
         Ok(())
     }
 
+    /// The report window: text with Copy and Close.
+    fn show_report(&self, title: &str, text: &str) {
+        set_text(self.report, title);
+        set_text(self.report_text, &text.replace("\r\n", "\n").replace('\n', "\r\n"));
+        unsafe {
+            ShowWindow(self.report, SW_SHOW);
+            SetForegroundWindow(self.report);
+        }
+    }
+
+    fn layout_report(&self) {
+        let mut client = rect(0, 0, 0, 0);
+        unsafe {
+            GetClientRect(self.report, &mut client);
+        }
+        let px = |v| self.px(v);
+        let (w, h) = (client.right, client.bottom);
+        move_to(self.report_text, rect(px(12), px(12), w - px(24), h - px(68)));
+        move_to(self.report_buttons[0].hwnd, rect(w - px(12 + 100 + 8 + 100), h - px(44), px(100), px(32)));
+        move_to(self.report_buttons[1].hwnd, rect(w - px(12 + 100), h - px(44), px(100), px(32)));
+        self.redraw(self.report);
+    }
+
+    fn run_test(&self) {
+        let (settings, client) = (self.read(), self.client.clone());
+        if self.testing.get() || !self.apply_job(0) || !self.apply_job(1) {
+            return;
+        }
+        self.testing.set(true);
+        let workers = [self.panels[0].worker.clone(), self.panels[1].worker.clone()];
+        let result = self.bench_result.clone();
+        std::thread::spawn(move || {
+            let test = crate::bench::test(&settings, &client, &workers);
+            *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(test);
+        });
+        self.redraw(self.bench);
+    }
+
+    fn layout_bench(&self) {
+        let mut client = rect(0, 0, 0, 0);
+        unsafe {
+            GetClientRect(self.bench, &mut client);
+        }
+        let px = |v| self.px(v);
+        let (w, h) = (client.right, client.bottom);
+        move_to(self.bench_buttons[0].hwnd, rect(w - px(16 + 100 + 8 + 100 + 8 + 140), h - px(48), px(140), px(32)));
+        move_to(self.bench_buttons[1].hwnd, rect(w - px(16 + 100 + 8 + 100), h - px(48), px(100), px(32)));
+        move_to(self.bench_buttons[2].hwnd, rect(w - px(16 + 100), h - px(48), px(100), px(32)));
+        self.redraw(self.bench);
+    }
+
+    /// One card per service: the run step by step (live), then the database test.
+    fn paint_bench(&self, dc: HDC, client: RECT) {
+        let p = self.palette();
+        unsafe {
+            FillRect(dc, &client, p.window_brush);
+        }
+        let px = |v| self.px(v);
+        let f = &self.fonts;
+        let one = DT_SINGLELINE | DT_VCENTER;
+        let test = self.bench_test.borrow();
+        text(dc, "⚡ Benchmark", rect(px(16), px(10), px(300), px(28)), f.title, ACCENT, one);
+        let head = match (&*test, self.testing.get()) {
+            (_, true) => "Testing the database and ETA sign-in...".to_string(),
+            (Some(t), _) => match &t.sign_in {
+                Ok(ms) => format!("Database {}   ·   ETA sign-in {ms:.0} ms   ·   tested {}", t.database, t.at),
+                Err(e) => format!("Database {}   ·   ETA sign-in failed: {e}", t.database),
+            },
+            _ => String::new(),
+        };
+        text(dc, &head, rect(px(16), px(40), client.right - px(32), px(18)), f.small, p.label, one | DT_END_ELLIPSIS);
+
+        let width = (client.right - px(44)) / 2;
+        for (i, panel) in self.panels.iter().enumerate() {
+            let worker = &panel.worker;
+            let x = px(16) + i as i32 * (width + px(12));
+            let card = rect(x, px(66), width, client.bottom - px(66 + 62));
+            round_box(dc, card, px(8), p.panel, p.border);
+            let (x, w) = (x + px(14), width - px(28));
+            let mut y = card.top + px(10);
+            let run = worker.timings.snapshot();
+            let stats = worker.stats();
+            text(dc, worker.source.name(), rect(x, y, w, px(20)), f.heading, ACCENT, one);
+            let (state, color) = match &run {
+                Some(r) if r.running => (format!("● Running  {:.1} s", r.seconds), RUNNING),
+                Some(r) => (format!("Finished in {:.1} s", r.seconds), p.label),
+                None => ("No run yet".to_string(), p.label),
+            };
+            text(dc, &state, rect(x, y, w, px(20)), f.label, color, one | DT_RIGHT);
+            y += px(26);
+
+            // three big numbers
+            let busiest = run.as_ref().and_then(|r| r.busiest());
+            let tiles = [
+                ("Receipts / s", format!("{:.0}", stats.rate), STAT_COLORS[4]),
+                ("Done this run", (worker.claimed.load(Ordering::Relaxed)).to_string(), STAT_COLORS[0]),
+                ("Bottleneck", busiest.map_or("-".to_string(), |l| l.name.replace(" (DB)", "")), STAT_COLORS[3]),
+            ];
+            let tile = (w - px(16)) / 3;
+            for (n, (title, value, color)) in tiles.iter().enumerate() {
+                let at = rect(x + n as i32 * (tile + px(8)), y, tile, px(52));
+                round_box(dc, at, px(6), p.input, p.border);
+                let title = if n == 1 { "Claimed" } else { title };
+                text(dc, title, rect(at.left, at.top + px(5), tile, px(14)), f.stat_label, p.label, one | DT_CENTER);
+                let font = if n == 2 { f.label } else { f.stat };
+                text(dc, value, rect(at.left, at.top + px(20), tile, px(28)), font, *color, one | DT_CENTER | DT_END_ELLIPSIS);
+            }
+            y += px(62);
+
+            // columns: step | last | average | bar | percent
+            let columns = [x, x + w - px(234), x + w - px(176), x + w - px(110), x + w - px(36)];
+            let row = |y: i32, cells: [&str; 3], font: HFONT, color: COLORREF| {
+                text(dc, cells[0], rect(columns[0], y, columns[1] - columns[0], px(18)), font, color, one | DT_END_ELLIPSIS);
+                text(dc, cells[1], rect(columns[1], y, px(54), px(18)), font, color, one | DT_RIGHT);
+                text(dc, cells[2], rect(columns[2], y, px(58), px(18)), font, color, one | DT_RIGHT);
+            };
+            let bar = |y: i32, share: f64, color: COLORREF| {
+                let length = columns[4] - columns[3] - px(8);
+                round_box(dc, rect(columns[3], y + px(5), length, px(8)), px(3), p.input, p.input);
+                let filled = (f64::from(length) * share.clamp(0.0, 1.0)) as i32;
+                if filled > 0 {
+                    round_box(dc, rect(columns[3], y + px(5), filled.max(px(4)), px(8)), px(3), color, color);
+                }
+            };
+            text(dc, "Run, step by step", rect(x, y, w, px(18)), f.section, p.text, one);
+            y += px(22);
+            row(y, ["Step", "Last ms", "Avg ms"], f.stat_label, p.label);
+            text(dc, "Busy", rect(columns[3], y, columns[4] - columns[3], px(18)), f.stat_label, p.label, one);
+            y += px(20);
+            match &run {
+                Some(run) if !run.lines.is_empty() => {
+                    let top = run.busiest().map_or("", |l| l.name);
+                    for l in &run.lines {
+                        let color = if l.name == top { STAT_COLORS[3] } else { p.text };
+                        row(y, [&l.name.replace(" (DB)", ""), &format!("{:.0}", l.last), &format!("{:.0}", l.avg)], f.small, color);
+                        bar(y, l.busy / 100.0, if l.name == top { STAT_COLORS[3] } else { ACCENT });
+                        text(dc, &format!("{:.0}%", l.busy), rect(columns[4], y, px(36), px(18)), f.small, color, one | DT_RIGHT);
+                        y += px(20);
+                    }
+                }
+                _ => {
+                    text(dc, "Press Start or One Batch: the steps appear here and update with every batch.", rect(x, y, w, px(36)), f.small, p.label, DT_LEFT | DT_WORDBREAK);
+                    y += px(40);
+                }
+            }
+
+            y = y.max(card.top + px(10 + 26 + 62 + 42 + 7 * 20)) + px(14);
+            text(dc, "Database test (100 rows, rolled back)", rect(x, y, w, px(18)), f.section, p.text, one);
+            y += px(24);
+            let Some(d) = test.as_ref().map(|t| &t.services[i]) else { continue };
+            let slowest = d.steps.iter().skip(2).map(|s| s.1).fold(0.0, f64::max);
+            for (name, ms, note) in &d.steps {
+                let color = if slowest > 0.0 && *ms >= slowest { STAT_COLORS[3] } else { p.text };
+                row(y, [name, &format!("{ms:.1}"), ""], f.small, color);
+                text(dc, note, rect(columns[3], y, x + w - columns[3], px(18)), f.small, p.label, one | DT_END_ELLIPSIS);
+                y += px(20);
+            }
+            if let Some(e) = &d.error {
+                text(dc, e, rect(x, y, w, px(50)), f.small, STOPPED, DT_LEFT | DT_WORDBREAK);
+            }
+        }
+    }
+
+    /// Runs a report on its own thread, so the window stays responsive.
+    fn run_report(&self, title: &'static str, work: impl FnOnce() -> String + Send + 'static) {
+        self.show_report(title, "Working...");
+        let result = self.report_result.clone();
+        std::thread::spawn(move || {
+            let text = work();
+            *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+        });
+    }
+
     fn clicked(&self, action: Action) {
         match action {
+            Action::Bench => {
+                unsafe {
+                    ShowWindow(self.bench, SW_SHOW);
+                    SetForegroundWindow(self.bench);
+                }
+                self.run_test();
+            }
+            Action::Retest => self.run_test(),
+            Action::CopyBench => {
+                let workers = [self.panels[0].worker.clone(), self.panels[1].worker.clone()];
+                let text = crate::bench::text(self.bench_test.borrow().as_ref(), &workers);
+                // through the report window's edit box, which knows how to copy
+                set_text(self.report_text, &text.replace('\n', "\r\n"));
+                unsafe {
+                    SendMessageW(self.report_text, EM_SETSEL, 0, -1);
+                    SendMessageW(self.report_text, WM_COPY, 0, 0);
+                }
+            }
+            Action::CloseBench => unsafe {
+                ShowWindow(self.bench, SW_HIDE);
+            },
+            Action::Indexes => {
+                let settings = self.read();
+                self.run_report("Recommended indexes", move || crate::bench::indexes(&settings));
+            }
+            Action::Copy => unsafe {
+                SendMessageW(self.report_text, EM_SETSEL, 0, -1);
+                SendMessageW(self.report_text, WM_COPY, 0, 0);
+            },
+            Action::CloseReport => unsafe {
+                ShowWindow(self.report, SW_HIDE);
+            },
             Action::Theme => {
                 self.dark.set(!self.dark.get());
                 self.apply_theme();
@@ -825,8 +1066,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                     app.paint_main(dc, client);
                 } else if hwnd == app.left {
                     app.paint_left(dc, client);
-                } else {
+                } else if hwnd == app.dialog {
                     app.paint_dialog(dc, client);
+                } else if hwnd == app.bench {
+                    app.paint_bench(dc, client);
+                } else {
+                    FillRect(dc, &client, app.palette().window_brush);
                 }
             });
             0
@@ -849,6 +1094,27 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
         }
         WM_SIZE if hwnd == app.main => {
             app.layout();
+            0
+        }
+        WM_SIZE if hwnd == app.bench => {
+            app.layout_bench();
+            0
+        }
+        WM_CLOSE if hwnd == app.bench => {
+            ShowWindow(hwnd, SW_HIDE);
+            0
+        }
+        WM_GETMINMAXINFO if hwnd == app.bench => {
+            let info = &mut *(l as *mut MINMAXINFO);
+            info.ptMinTrackSize = POINT { x: app.px(860), y: app.px(640) };
+            0
+        }
+        WM_SIZE if hwnd == app.report => {
+            app.layout_report();
+            0
+        }
+        WM_CLOSE if hwnd == app.report => {
+            ShowWindow(hwnd, SW_HIDE);
             0
         }
         WM_GETMINMAXINFO if hwnd == app.main => {
@@ -934,7 +1200,16 @@ fn build() -> App {
     let left = create("SubmitServWindow", "", WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, rect(0, 0, 10, 10), main, null_mut());
 
     let top = |value: &str, action| make_button(main, value, action, rect(0, 0, 10, 10), GRAY, fonts.button);
-    let top_buttons = [top("☀  Light Mode", Action::Theme), top("⚙  Config", Action::Config)];
+    let top_buttons = [top("☀  Light Mode", Action::Theme), top("⚙  Config", Action::Config), top("Indexes", Action::Indexes), top("⚡ Benchmark", Action::Bench)];
+    let report_style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+    let report = create("SubmitServWindow", "Report", report_style, 0, centered(860, 640, report_style), main, null_mut());
+    let text_style = WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32 | ES_AUTOHSCROLL as u32;
+    let report_text = create("EDIT", "", text_style, 0, rect(0, 0, 10, 10), report, fonts.input);
+    let bottom = |value: &str, action, color| make_button(report, value, action, rect(0, 0, 10, 10), color, fonts.button);
+    let report_buttons = [bottom("Copy", Action::Copy, ACCENT), bottom("Close", Action::CloseReport, GRAY)];
+    let bench = create("SubmitServWindow", "Benchmark", report_style, 0, centered(980, 720, report_style), main, null_mut());
+    let bottom = |value: &str, action, color| make_button(bench, value, action, rect(0, 0, 10, 10), color, fonts.button);
+    let bench_buttons = [bottom("Test again", Action::Retest, GREEN_BUTTON), bottom("Copy", Action::CopyBench, ACCENT), bottom("Close", Action::CloseBench, GRAY)];
 
     // ---- left panel, 448 wide inside (leaving room for the scroll bar)
     let mut b = Builder { parent: left, dpi, fonts: &fonts, form: Form::default() };
@@ -1058,6 +1333,16 @@ fn build() -> App {
         dialog_form,
         scroll: Cell::new(0),
         top_buttons,
+        report,
+        report_text,
+        report_buttons,
+        client: client.clone(),
+        report_result: Arc::default(),
+        bench,
+        bench_buttons,
+        bench_result: Arc::default(),
+        bench_test: RefCell::default(),
+        testing: Cell::new(false),
         credentials,
         connection,
         schedule_area,

@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod bench;
 mod config;
 mod db;
 mod eta;
@@ -24,6 +25,19 @@ fn headless(args: &[String]) -> i32 {
             return 2;
         }
     };
+    let client = Arc::new(eta::Client::new());
+    match args.first().map(String::as_str) {
+        Some("benchmark") => {
+            let workers = [db::Source::Billing, db::Source::WinCash].map(|s| pipeline::Worker::new(s, client.clone()));
+            println!("{}", bench::text(Some(&bench::test(&settings, &client, &workers)), &workers));
+            return 0;
+        }
+        Some("indexes") => {
+            println!("{}", bench::indexes(&settings));
+            return 0;
+        }
+        _ => {}
+    }
     let source = match args.first().map(String::as_str) {
         Some("billing") => db::Source::Billing,
         Some("wincash") => db::Source::WinCash,
@@ -33,7 +47,7 @@ fn headless(args: &[String]) -> i32 {
         }
     };
     let seconds: Option<u64> = args.iter().position(|a| a == "--seconds").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok());
-    let worker = pipeline::Worker::new(source, Arc::new(eta::Client::new()));
+    let worker = pipeline::Worker::new(source, client);
     worker.log.echo.store(true, Ordering::Relaxed);
     worker.start(settings, args.iter().any(|a| a == "--one-batch"));
     let started = Instant::now();
@@ -44,6 +58,7 @@ fn headless(args: &[String]) -> i32 {
         std::thread::sleep(Duration::from_millis(50));
     }
     let stats = worker.stats();
+    println!("{}", worker.timings.report());
     println!("done: claimed {} rejected {} seconds {:.1}", worker.claimed.load(Ordering::Relaxed), stats.rejected, started.elapsed().as_secs_f64());
     0
 }
